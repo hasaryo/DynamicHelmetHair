@@ -112,28 +112,6 @@ namespace DynamicHelmetHair
 		std::mutex                                         g_trackerMutex;
 		std::unordered_map<RE::FormID, ActorTrackState>    g_actorTrackers;
 
-		// Last reported BSFaceGenNiNode app-cull state per actor, so the [FaceGenCulled] warning is
-		// emitted on transition only. The 500 ms NPC maintenance pass re-runs UpdateActorHeadgear, so
-		// logging unconditional state would spam the user log and bury the interesting lines.
-		//
-		// Deliberately separate from ActorTrackState: that entry only appears once hair geometry is
-		// tracked, but the cull must be reported even for an actor we never fit hair on. Never take
-		// this lock while g_trackerMutex is held - always forget entries outside a tracker scope.
-		std::mutex                                      g_faceGenCulledLogMutex;
-		std::unordered_map<RE::FormID, bool>            g_faceGenCulledLogged;
-
-		void ForgetFaceGenCullLog(RE::FormID a_actorID)
-		{
-			std::scoped_lock lock(g_faceGenCulledLogMutex);
-			g_faceGenCulledLogged.erase(a_actorID);
-		}
-
-		void ClearFaceGenCullLog()
-		{
-			std::scoped_lock lock(g_faceGenCulledLogMutex);
-			g_faceGenCulledLogged.clear();
-		}
-
 		std::mutex                     g_npcQueueMutex;
 		std::deque<RE::FormID>         g_npcPendingQueue;
 		std::unordered_set<RE::FormID> g_npcPendingSet;
@@ -1509,8 +1487,6 @@ namespace DynamicHelmetHair
 			removedTrack = {};
 			HairSolver::CleanupActor(a_actorID);
 
-			ForgetFaceGenCullLog(a_actorID);
-
 			if (needsEngine3DReset && resetActor && resetActor->Get3D(false) && !resetActor->IsDead()) {
 				resetActor->DoReset3D(false);
 				if (Settings::IsDebugLogging()) {
@@ -1670,7 +1646,6 @@ namespace DynamicHelmetHair
 			std::scoped_lock lock(g_trackerMutex);
 			g_actorTrackers.clear();
 		}
-		ClearFaceGenCullLog();
 		g_lastNPCMaintenanceTime = {};
 		g_lastNPCDiscoveryTime = {};
 		HairSolver::ClearBackupCache();
@@ -1688,7 +1663,6 @@ namespace DynamicHelmetHair
 			std::scoped_lock lock(g_trackerMutex);
 			g_actorTrackers.clear();
 		}
-		ClearFaceGenCullLog();
 		g_lastNPCMaintenanceTime = {};
 		g_lastNPCDiscoveryTime = {};
 		HairSolver::ClearBackupCache();
@@ -2459,7 +2433,7 @@ namespace DynamicHelmetHair
 
 		if (Settings::IsDebugLogging() && !a_fromRetry) {
 			logs::info(
-				"[UpdateActorHeadgear:{}] actor=0x{:08X} player={} hasHiddenHairHeadgear={} headgear='{}' (0x{:08X}) preHood={} forceOpen={} bodySlot={} hairGeoms={} (dyn={} static={} skippedProxies={}) active={} faceNodeCulled={}",
+				"[UpdateActorHeadgear:{}] actor=0x{:08X} player={} hasHiddenHairHeadgear={} headgear='{}' (0x{:08X}) preHood={} forceOpen={} bodySlot={} hairGeoms={} (dyn={} static={} skippedProxies={}) active={}",
 				a_reason,
 				actorID,
 				isPlayer,
@@ -2473,114 +2447,7 @@ namespace DynamicHelmetHair
 				discovery.dynamicShapes.size(),
 				discovery.staticGeoms.size(),
 				discovery.skippedProxies,
-				shouldShowAndFitHair,
-				faceNode->GetAppCulled());
-		}
-
-		// A culled BSFaceGenNiNode hides the entire head (face, hair and overlays). We never clear
-		// this flag ourselves (see UnhideHairGeometry), so a surprising value is worth reporting even
-		// without bDebugLogging.
-		//
-		// Vanilla culls this node itself when a slot-30 (kHead) armor actually replaces the head with
-		// a race-valid armature - that is the intended look for a full helm (e.g. Dwarven Helmet
-		// 0x0001394F), so it is NOT a fault. Only two shapes are interesting: a kHead armor that has
-		// no armature valid for the race (slot consumed, nothing attached, e.g. Ancient Nord Helmet
-		// 0x0001FD77), and a cull with no kHead armor worn at all. Reporting the vanilla case would
-		// fire on every guard in the world and train users to ignore the line.
-		//
-		// Reported on transition only: the NPC maintenance pass calls this every ~500 ms for tracked
-		// actors, so logging raw state would emit hundreds of identical lines per minute.
-		const bool faceGenCulled = faceNode->GetAppCulled();
-		bool       faceGenCullChanged = false;
-		{
-			std::scoped_lock lock(g_faceGenCulledLogMutex);
-			auto             it = g_faceGenCulledLogged.find(actorID);
-			if (it == g_faceGenCulledLogged.end()) {
-				g_faceGenCulledLogged.emplace(actorID, faceGenCulled);
-				// First observation of a culled face node is itself the transition we care about.
-				faceGenCullChanged = faceGenCulled;
-			} else if (it->second != faceGenCulled) {
-				it->second = faceGenCulled;
-				faceGenCullChanged = true;
-			}
-		}
-		if (faceGenCulled && faceGenCullChanged && !a_fromRetry) {
-			// Name every worn head-slot armor, not just activeHeadgear: a slot-30 (kHead) helmet is
-			// classified as excluded headgear, so activeHeadgear is null exactly where the cull is
-			// most likely - reporting '<none>' there would hide the culprit.
-			//
-			// Declaring kHead is not enough to call the cull expected. Vanilla only hides the facegen node
-			// when it actually attaches a replacement head, i.e. when a race-valid armature exists. An
-			// armor whose only armatures fail IsValidRace (e.g. the draugr 'Ancient Nord Helmet'
-			// 0x0001FD77 - ARMO slots=[kHead(30)] but ARMA=[none] on a Nord) consumes the head slot,
-			// attaches nothing, and vanilla culls the face node anyway: the head vanishes and no helmet
-			// draws either. Reporting that as 'expected' would hide the one case worth seeing.
-			std::string wornHeadgear;
-			bool        anyWornHeadSlot = false;
-			bool        anyWornHeadSlotWithMesh = false;
-			for (const auto* armo : state.wornHeadArmors) {
-				if (!armo) {
-					continue;
-				}
-				const auto wornCls = ClassifyArmorHeadSlots(armo, a_actor->GetRace());
-				if (wornCls.hasHeadSlot) {
-					anyWornHeadSlot = true;
-					anyWornHeadSlotWithMesh = anyWornHeadSlotWithMesh || !wornCls.matchingAddons.empty();
-				}
-				if (!wornHeadgear.empty()) {
-					wornHeadgear += ", ";
-				}
-				wornHeadgear += std::format(
-					"'{}' (0x{:08X}) slots={} arma={}",
-					SafeStr(armo->GetName()),
-					armo->GetFormID(),
-					FormatHeadSlots(wornCls.combinedMask),
-					wornCls.matchingAddons.empty() ? "<none>" : std::format("{} valid", wornCls.matchingAddons.size()));
-			}
-			if (wornHeadgear.empty()) {
-				wornHeadgear = "<none>";
-			}
-
-			if (anyWornHeadSlotWithMesh) {
-				// Expected: a kHead armor replaces the head, so vanilla hides the facegen node. Debug-only.
-				if (Settings::IsDebugLogging()) {
-					logs::info(
-						"[FaceGenCulled] actor=0x{:08X} '{}' faceNode app-culled as expected for a kHead(30) head replacement. wornHeadgear=[{}] reason={}",
-						actorID,
-						SafeStr(a_actor->GetName()),
-						wornHeadgear,
-						a_reason);
-				}
-			} else if (anyWornHeadSlot) {
-				// kHead is claimed but no armature is valid for this race: the head slot is consumed and
-				// nothing replaces it, so the face node is culled for an invisible helmet. Real bug.
-				logs::warn(
-					"[FaceGenCulled] actor=0x{:08X} '{}' faceNode=0x{:016X} is app-culled by a kHead(30) armor with NO armature valid for this race; the head is hidden and nothing draws in its place. wornHeadgear=[{}] race=0x{:08X} reason={}",
-					actorID,
-					SafeStr(a_actor->GetName()),
-					reinterpret_cast<std::uintptr_t>(faceNode),
-					wornHeadgear,
-					a_actor->GetRace() ? a_actor->GetRace()->GetFormID() : 0,
-					a_reason);
-			} else {
-				// No kHead armor, yet the face node is hidden: this is the "head disappeared" bug shape.
-				logs::warn(
-					"[FaceGenCulled] actor=0x{:08X} '{}' faceNode=0x{:016X} is app-culled with NO kHead(30) armor worn; the whole head is being hidden. wornHeadgear=[{}] active='{}' (0x{:08X}) hiddenHairHeadgear={} reason={}",
-					actorID,
-					SafeStr(a_actor->GetName()),
-					reinterpret_cast<std::uintptr_t>(faceNode),
-					wornHeadgear,
-					state.activeHeadgear ? SafeStr(state.activeHeadgear->GetName()) : "<none>",
-					state.activeHeadgear ? state.activeHeadgear->GetFormID() : 0,
-					state.hasHiddenHairHeadgear,
-					a_reason);
-			}
-		} else if (!faceGenCulled && faceGenCullChanged && !a_fromRetry) {
-			logs::info(
-				"[FaceGenCulled] actor=0x{:08X} '{}' faceNode is visible again. reason={}",
-				actorID,
-				SafeStr(a_actor->GetName()),
-				a_reason);
+				shouldShowAndFitHair);
 		}
 
 		if (isPlayer && discovery.allGeoms.empty() && Settings::IsDebugLogging() && !a_fromRetry) {
@@ -2593,7 +2460,6 @@ namespace DynamicHelmetHair
 			HairSolver::RestoreActorHair(actorID, discovery.dynamicShapes);
 
 			std::uint32_t reHidPartitions = 0;
-			bool          forgotFromTracker = false;
 			{
 				std::scoped_lock lock(g_trackerMutex);
 				if (auto it = g_actorTrackers.find(actorID); it != g_actorTrackers.end()) {
@@ -2614,12 +2480,8 @@ namespace DynamicHelmetHair
 					ClearUnhiddenRecords(track);
 					if (!isPlayer) {
 						g_actorTrackers.erase(it);
-						forgotFromTracker = true;
 					}
 				}
-			}
-			if (forgotFromTracker) {
-				ForgetFaceGenCullLog(actorID);
 			}
 
 			if (!isPlayer) {
@@ -2734,7 +2596,6 @@ namespace DynamicHelmetHair
 		if (outcome == HairSolver::SolveOutcome::kDegradedToHidden) {
 			HairSolver::RestoreActorHair(actorID, discovery.dynamicShapes);
 			std::uint32_t reHidPartitions = 0;
-			bool          forgotFromTracker = false;
 			{
 				std::scoped_lock lock(g_trackerMutex);
 				if (auto it = g_actorTrackers.find(actorID); it != g_actorTrackers.end()) {
@@ -2749,12 +2610,8 @@ namespace DynamicHelmetHair
 					ClearUnhiddenRecords(track);
 					if (!isPlayer) {
 						g_actorTrackers.erase(it);
-						forgotFromTracker = true;
 					}
 				}
-			}
-			if (forgotFromTracker) {
-				ForgetFaceGenCullLog(actorID);
 			}
 			if (!isPlayer || reHidPartitions > 0) {
 				HairSolver::CleanupActor(actorID);
