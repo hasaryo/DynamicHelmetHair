@@ -22,10 +22,3 @@ vs*/
 output.txt
 inspect_pe.py
 compile_commands.json
-
-# local screenshot crops (VR stereo panoramas are large)
-.tmpcaps/
-
-# python bytecode
-__pycache__/
-*.pyc
