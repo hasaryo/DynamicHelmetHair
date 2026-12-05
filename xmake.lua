@@ -59,3 +59,12 @@ target("DynamicHelmetHair")
             print("Kept existing INI -> " .. dest_ini)
         end
     end)
+
+-- Isolated ownership-policy regression test; does not require a game process.
+target("HeadgearAppearanceGuardTest")
+    set_default(false)
+    set_kind("binary")
+    set_languages("c++23")
+    add_files("tests/HeadgearAppearanceGuardTest.cpp")
+    add_includedirs("src")
+target_end()

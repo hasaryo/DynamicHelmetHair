@@ -6,6 +6,7 @@
 // Modding Exception. See LICENSE.txt and EXCEPTIONS.md for details.
 
 #include "HeadgearInspector.h"
+#include "HeadgearAppearanceGuard.h"
 #include "HairSolver.h"
 #include "Settings.h"
 
@@ -325,6 +326,17 @@ namespace DynamicHelmetHair
 			bool                            isExcludedHeadgear{ false };
 			bool                            isActiveHeadgear{ false };
 		};
+
+		bool HeadgearAppearanceReplaced(RE::Actor* actor, RE::TESObjectARMO* armor)
+		{
+			if (!actor || !armor) return false;
+			const auto& biped = actor->GetBiped(false);
+			if (!biped) return false;
+			return Compatibility::AppearanceReplaced(biped->objects, armor,
+				[armor](const RE::TESObjectARMA* addon) {
+					return std::find(armor->armorAddons.begin(), armor->armorAddons.end(), addon) != armor->armorAddons.end();
+				});
+		}
 
 		struct CurrentHeadgearState
 		{
@@ -1363,7 +1375,7 @@ namespace DynamicHelmetHair
 
 			const RE::FormID actorID = a_actor->GetFormID();
 			const auto       state = FindCurrentHeadgearState(a_actor);
-			if (state.hasHiddenHairHeadgear || !state.activeHeadgear) {
+			if (state.hasHiddenHairHeadgear || !state.activeHeadgear || HeadgearAppearanceReplaced(a_actor, state.activeHeadgear)) {
 				std::scoped_lock lock(g_trackerMutex);
 				if (auto it = g_actorTrackers.find(actorID); it != g_actorTrackers.end()) {
 					it->second.openHeadgearActive = false;
@@ -2462,7 +2474,7 @@ namespace DynamicHelmetHair
 		}
 
 		const auto state = FindCurrentHeadgearState(a_actor);
-		if (state.hasHiddenHairHeadgear || !state.activeHeadgear) {
+		if (state.hasHiddenHairHeadgear || !state.activeHeadgear || HeadgearAppearanceReplaced(a_actor, state.activeHeadgear)) {
 			return;
 		}
 
@@ -2523,6 +2535,33 @@ namespace DynamicHelmetHair
 
 		const auto state = FindCurrentHeadgearState(a_actor);
 		const auto discovery = CollectActorHairGeometries(a_actor, faceNode, state.wornHeadArmors, state.wornWigArmors);
+
+		// A transmog system may preserve the real ARMO identity while staging a
+		// different ARMA/model. Never use that replacement hair as a helmet shell.
+		if (HeadgearAppearanceReplaced(a_actor, state.activeHeadgear)) {
+			HairSolver::RestoreActorHair(actorID);
+			const auto fp = ComputeHeadgear3DFingerprint(a_actor, state.activeHeadgear);
+			bool changed = false;
+			{
+				std::scoped_lock lock(g_trackerMutex);
+				auto& track = g_actorTrackers[actorID];
+				changed = track.activeHeadgearFormID != state.activeHeadgear->GetFormID() ||
+					track.activeHeadgear3DFingerprint != fp.hash || !track.headgearHiddenByExternalMod;
+				RestoreHoodCulledAccessories(track);
+				RehidePreviouslyUnhiddenHair(track, discovery.allGeoms);
+				ClearUnhiddenRecords(track);
+				ClearTrackedHairGeoms(track);
+				CancelHelmetRetry(track);
+				CancelHairAttachWait(track);
+				// Retain the fingerprint monitor so normal fitting resumes when the
+				// real headgear's own addon/model returns, without an equip event.
+				track.activeHeadgearFormID = state.activeHeadgear->GetFormID();
+				track.activeHeadgear3DFingerprint = fp.hash;
+				track.headgearHiddenByExternalMod = true;
+			}
+			if (changed) logs::info("[OG-TRANSMOG-GUARD1] actor=0x{:08X} gear=0x{:08X} '{}' displayed addon does not belong to worn headgear; restored hair and suspended fitting until its model changes", actorID, state.activeHeadgear->GetFormID(), SafeStr(state.activeHeadgear->GetName()));
+			return;
+		}
 
 		const bool shouldShowAndFitHair = (!state.hasHiddenHairHeadgear && state.activeHeadgear != nullptr);
 
