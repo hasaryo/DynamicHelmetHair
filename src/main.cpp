@@ -5,6 +5,7 @@
 // GNU General Public License v3.0 or later with the CommonLibSSE-NG
 // Modding Exception. See LICENSE.txt and EXCEPTIONS.md for details.
 
+#include "HairSolver.h"
 #include "HeadgearInspector.h"
 #include "SMFMenu.h"
 #include "Settings.h"
@@ -40,6 +41,7 @@ namespace
 		switch (a_msg->type) {
 		case SKSE::MessagingInterface::kDataLoaded:
 			logs::info("SKSE event: kDataLoaded");
+			DynamicHelmetHair::HairSolver::NoteMainThread();
 			DynamicHelmetHair::HeadgearInspector::Register();
 			DynamicHelmetHair::SMFMenu::Register();
 			break;

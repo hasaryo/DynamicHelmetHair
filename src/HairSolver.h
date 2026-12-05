@@ -21,6 +21,12 @@ namespace DynamicHelmetHair::HairSolver
 
 	void InstallHooks();
 
+	// Main-thread tracking: the hair VB/IB pointer swaps and their Release() calls must not race the
+	// renderer, which reads TriShape buffer pointers on the main thread.
+	void               NoteMainThread() noexcept;
+	[[nodiscard]] bool IsOnMainThread() noexcept;  // true while the main thread is still unknown
+	void               WarnIfOffMainThread(const char* a_where, RE::FormID a_actorID);
+
 	[[nodiscard]] bool HasActiveDeformation() noexcept;
 
 	void ClearBackupCache();
@@ -41,7 +47,8 @@ namespace DynamicHelmetHair::HairSolver
 		bool                                       a_forceOpenHelmet,
 		bool                                       a_hasBodySlot);
 
-	void RestoreActorHair(RE::FormID a_actorID, const std::vector<RE::BSDynamicTriShape*>& a_hairShapes);
+	// Restores every hair shape this actor has deformed, including shapes the engine has since detached.
+	void RestoreActorHair(RE::FormID a_actorID);
 
 	void ReapplyIfOverwritten(
 		const char*          a_source,

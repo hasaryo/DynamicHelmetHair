@@ -22,3 +22,6 @@ vs*/
 output.txt
 inspect_pe.py
 compile_commands.json
+
+# PR test checkouts
+PRs/

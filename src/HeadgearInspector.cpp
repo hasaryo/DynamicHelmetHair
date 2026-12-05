@@ -50,6 +50,11 @@ namespace DynamicHelmetHair
 		constexpr std::uint32_t kMaxHelmetRetries = 20;
 		constexpr double        kRetryIntervalMs = 25.0;
 
+		// Hair-attach wait: on an equip the engine can detach the hair headpart and reattach it seconds later,
+		// and no NiNodeUpdateEvent is guaranteed to follow. Poll for the hair instead of relying on that event.
+		constexpr std::uint32_t kMaxHairAttachPolls = 50;
+		constexpr double        kHairAttachPollIntervalMs = 200.0;
+
 		// NPC performance & throttle constants
 		constexpr std::size_t kMaxNPCsPerFrame = 2;
 		constexpr double      kMaxNPCFrameBudgetMs = 2.0;
@@ -103,6 +108,11 @@ namespace DynamicHelmetHair
 			RE::FormID                            retryHeadgearFormID{ 0 };
 			std::uint32_t                         retryAttempts{ 0 };
 			std::chrono::steady_clock::time_point lastRetryTime{};
+
+			bool                                  hairWaitActive{ false };
+			RE::FormID                            hairWaitHeadgearFormID{ 0 };
+			std::uint32_t                         hairWaitPolls{ 0 };
+			std::chrono::steady_clock::time_point hairWaitLastPollTime{};
 
 			RE::FormID                            activeHeadgearFormID{ 0 };
 			std::uint64_t                         activeHeadgear3DFingerprint{ 0 };
@@ -229,6 +239,30 @@ namespace DynamicHelmetHair
 			a_track.retryActive = false;
 			a_track.retryHeadgearFormID = 0;
 			a_track.retryAttempts = 0;
+		}
+
+		// Returns the number of polls already made if a wait was running, so callers can log the outcome.
+		std::uint32_t CancelHairAttachWait(ActorTrackState& a_track) noexcept
+		{
+			const std::uint32_t polls = a_track.hairWaitActive ? a_track.hairWaitPolls : 0;
+			a_track.hairWaitActive = false;
+			a_track.hairWaitHeadgearFormID = 0;
+			a_track.hairWaitPolls = 0;
+			return polls;
+		}
+
+		// Starts a wait for this headgear; returns false if one is already running for it, so polling from
+		// the tick does not reset its own counter.
+		bool ArmHairAttachWait(ActorTrackState& a_track, RE::FormID a_headgearFormID) noexcept
+		{
+			if (a_track.hairWaitActive && a_track.hairWaitHeadgearFormID == a_headgearFormID) {
+				return false;
+			}
+			a_track.hairWaitActive = true;
+			a_track.hairWaitHeadgearFormID = a_headgearFormID;
+			a_track.hairWaitPolls = 0;
+			a_track.hairWaitLastPollTime = std::chrono::steady_clock::now();
+			return true;
 		}
 
 		struct Headgear3DFingerprint
@@ -1469,7 +1503,7 @@ namespace DynamicHelmetHair
 						const auto state = FindCurrentHeadgearState(actor);
 						const auto discovery = CollectActorHairGeometries(actor, faceNode, state.wornHeadArmors, state.wornWigArmors);
 
-						HairSolver::RestoreActorHair(a_actorID, discovery.dynamicShapes);
+						HairSolver::RestoreActorHair(a_actorID);
 						if (hadTrack) {
 							const std::uint32_t reHidPartitions = RehidePreviouslyUnhiddenHair(removedTrack, discovery.allGeoms);
 							if (!state.activeHeadgear && !state.hasHiddenHairHeadgear) {
@@ -1817,16 +1851,40 @@ namespace DynamicHelmetHair
 		if (a_actorID == 0) {
 			return;
 		}
-		bool tracked = false;
-		{
-			std::scoped_lock lock(g_trackerMutex);
-			tracked = g_actorTrackers.contains(a_actorID);
+
+		const auto cleanup = [](RE::FormID a_id) {
+			bool tracked = false;
+			{
+				std::scoped_lock lock(g_trackerMutex);
+				tracked = g_actorTrackers.contains(a_id);
+			}
+			if (tracked) {
+				CleanupActorState(a_id, "Character::Set3D(null)", false);
+			} else {
+				HairSolver::CleanupActor(a_id);
+			}
+		};
+
+		// The cleanup swaps TriShape buffer pointers back and Release()s our buffers, which must not
+		// race the main-thread renderer. The detached 3D stays alive through the backups' NiPointers,
+		// so deferring the restore to the main thread is safe.
+		if (!HairSolver::IsOnMainThread()) {
+			if (auto* taskInterface = SKSE::GetTaskInterface()) {
+				HairSolver::WarnIfOffMainThread("Character::Set3D(null) cleanup (deferred to main thread)", a_actorID);
+				taskInterface->AddTask([a_actorID, cleanup]() {
+					cleanup(a_actorID);
+					// New 3D may have been attached and solved before this task ran; re-queue so the
+					// fresh solve this cleanup just undid is redone.
+					auto* actor = RE::TESForm::LookupByID<RE::Actor>(a_actorID);
+					if (actor && actor->Get3D(false) && Settings::IsEnabled() && Settings::IsEnableNPCs()) {
+						EnqueueNPCUpdate(a_actorID);
+					}
+				});
+				return;
+			}
 		}
-		if (tracked) {
-			CleanupActorState(a_actorID, "Character::Set3D(null)", false);
-		} else {
-			HairSolver::CleanupActor(a_actorID);
-		}
+
+		cleanup(a_actorID);
 	}
 
 	bool HeadgearInspector::IsSmpProbeActive() noexcept
@@ -1884,6 +1942,9 @@ namespace DynamicHelmetHair
 			std::vector<RE::NiPointer<RE::BSGeometry>> trackedGeomsCopy;
 			bool                                       playerRetryDue = false;
 			RE::FormID                                 retryGearID = 0;
+			bool                                       hairWaitDue = false;
+			bool                                       hairWaitExpired = false;
+			RE::FormID                                 hairWaitGearID = 0;
 
 			{
 				std::scoped_lock lock(g_trackerMutex);
@@ -1897,6 +1958,20 @@ namespace DynamicHelmetHair
 						if (elapsedMs >= kRetryIntervalMs) {
 							playerRetryDue = true;
 							retryGearID = track.retryHeadgearFormID;
+						}
+					} else if (track.hairWaitActive) {
+						const double elapsedMs =
+							std::chrono::duration<double, std::milli>(now - track.hairWaitLastPollTime).count();
+						if (elapsedMs >= kHairAttachPollIntervalMs) {
+							hairWaitGearID = track.hairWaitHeadgearFormID;
+							if (track.hairWaitPolls >= kMaxHairAttachPolls) {
+								CancelHairAttachWait(track);
+								hairWaitExpired = true;
+							} else {
+								++track.hairWaitPolls;
+								track.hairWaitLastPollTime = now;
+								hairWaitDue = true;
+							}
 						}
 					}
 				}
@@ -1952,6 +2027,26 @@ namespace DynamicHelmetHair
 						}
 					}
 					UpdateActorHeadgear(a_player, "Retry:Helmet3D", true);
+				}
+			}
+
+			if (hairWaitExpired && Settings::IsDebugLogging()) {
+				logs::info(
+					"[HairAttachWait] Hair never attached under headgear 0x{:08X} within {:.0f} ms; waiting for the next 3D update",
+					hairWaitGearID,
+					kMaxHairAttachPolls * kHairAttachPollIntervalMs);
+			}
+
+			if (hairWaitDue) {
+				const auto state = FindCurrentHeadgearState(a_player);
+				if (state.hasHiddenHairHeadgear || !state.activeHeadgear ||
+				    state.activeHeadgear->GetFormID() != hairWaitGearID) {
+					std::scoped_lock lock(g_trackerMutex);
+					if (auto it = g_actorTrackers.find(playerID); it != g_actorTrackers.end()) {
+						CancelHairAttachWait(it->second);
+					}
+				} else {
+					UpdateActorHeadgear(a_player, "Retry:HairAttach", true);
 				}
 			}
 
@@ -2457,7 +2552,7 @@ namespace DynamicHelmetHair
 		}
 
 		if (!shouldShowAndFitHair) {
-			HairSolver::RestoreActorHair(actorID, discovery.dynamicShapes);
+			HairSolver::RestoreActorHair(actorID);
 
 			std::uint32_t reHidPartitions = 0;
 			{
@@ -2465,6 +2560,7 @@ namespace DynamicHelmetHair
 				if (auto it = g_actorTrackers.find(actorID); it != g_actorTrackers.end()) {
 					auto& track = it->second;
 					CancelHelmetRetry(track);
+					CancelHairAttachWait(track);
 					ClearTrackedHairGeoms(track);
 					track.activeHeadgearFormID = 0;
 					track.activeHeadgear3DFingerprint = 0;
@@ -2566,11 +2662,29 @@ namespace DynamicHelmetHair
 		}
 
 		if (discovery.dynamicShapes.empty() && discovery.staticGeoms.empty()) {
+			// Nothing to fit right now, so drop any fit left from earlier headgear (e.g. the previous hood in a
+			// hood-to-hood swap); otherwise the reapply paths keep pushing that stale fit onto the hair.
+			HairSolver::RestoreActorHair(actorID);
+
+			bool armedHairWait = false;
 			{
 				std::scoped_lock lock(g_trackerMutex);
 				if (auto it = g_actorTrackers.find(actorID); it != g_actorTrackers.end()) {
 					CancelHelmetRetry(it->second);
+					// No hair under the face node at all: the engine is still reattaching the headpart.
+					if (isPlayer && discovery.allGeoms.empty()) {
+						armedHairWait = ArmHairAttachWait(it->second, state.activeHeadgear->GetFormID());
+					} else {
+						CancelHairAttachWait(it->second);
+					}
 				}
+			}
+			if (armedHairWait && Settings::IsDebugLogging()) {
+				logs::info(
+					"  [HairAttachWait] Hair not attached yet under '{}' — polling every {:.0f} ms for up to {:.0f} ms",
+					SafeStr(state.activeHeadgear->GetName()),
+					kHairAttachPollIntervalMs,
+					kMaxHairAttachPolls * kHairAttachPollIntervalMs);
 			}
 			if (isPlayer && !a_fromRetry && !discovery.allGeoms.empty()) {
 				if (auto* player = RE::PlayerCharacter::GetSingleton()) {
@@ -2583,6 +2697,25 @@ namespace DynamicHelmetHair
 			return;
 		}
 
+		std::uint32_t hairWaitPolls = 0;
+		{
+			std::scoped_lock lock(g_trackerMutex);
+			if (auto it = g_actorTrackers.find(actorID); it != g_actorTrackers.end()) {
+				hairWaitPolls = CancelHairAttachWait(it->second);
+			}
+		}
+		if (hairWaitPolls > 0 && Settings::IsDebugLogging()) {
+			logs::info(
+				"  [HairAttachWait] Hair attached under '{}' after {} poll(s) — fitting now",
+				SafeStr(state.activeHeadgear->GetName()),
+				hairWaitPolls);
+		}
+
+		// A hair-attach poll also passes a_fromRetry (to keep its repeated calls quiet), but it is not a helmet
+		// 3D retry: if the helmet has no triangles yet it must still start the helmet retry below.
+		const bool fromHelmetRetry =
+			a_fromRetry && !(a_reason && std::string_view(a_reason) == "Retry:HairAttach");
+
 		const auto outcome = HairSolver::ApplyAntiClipping(
 			a_actor,
 			state.activeHeadgear,
@@ -2594,7 +2727,7 @@ namespace DynamicHelmetHair
 			state.hasBodySlot);
 
 		if (outcome == HairSolver::SolveOutcome::kDegradedToHidden) {
-			HairSolver::RestoreActorHair(actorID, discovery.dynamicShapes);
+			HairSolver::RestoreActorHair(actorID);
 			std::uint32_t reHidPartitions = 0;
 			{
 				std::scoped_lock lock(g_trackerMutex);
@@ -2668,7 +2801,7 @@ namespace DynamicHelmetHair
 				}
 			}
 
-			if (a_fromRetry && Settings::IsDebugLogging()) {
+			if (fromHelmetRetry && Settings::IsDebugLogging()) {
 				logs::info(
 					"  [HelmetRetry] Actor 0x{:08X} '{}' (0x{:08X}) 3D attached on attempt #{}; anti-clipping applied",
 					actorID,
@@ -2692,7 +2825,7 @@ namespace DynamicHelmetHair
 		const bool fromBipedChange =
 			a_reason && (std::string_view(a_reason).find("Biped3DChanged") != std::string_view::npos);
 		if (!a_fromRetry && fromBipedChange) {
-			HairSolver::RestoreActorHair(actorID, discovery.dynamicShapes);
+			HairSolver::RestoreActorHair(actorID);
 			{
 				std::scoped_lock lock(g_trackerMutex);
 				if (auto it = g_actorTrackers.find(actorID); it != g_actorTrackers.end()) {
@@ -2716,7 +2849,7 @@ namespace DynamicHelmetHair
 		{
 			std::scoped_lock lock(g_trackerMutex);
 			auto&            track = g_actorTrackers[actorID];
-			if (!a_fromRetry) {
+			if (!fromHelmetRetry) {
 				track.retryHeadgearFormID = state.activeHeadgear->GetFormID();
 				track.retryAttempts = 0;
 				track.lastRetryTime = std::chrono::steady_clock::now();
@@ -2725,7 +2858,7 @@ namespace DynamicHelmetHair
 			currentAttempts = track.retryAttempts;
 		}
 
-		if (!a_fromRetry) {
+		if (!fromHelmetRetry) {
 			if (Settings::IsDebugLogging()) {
 				logs::info(
 					"  [HelmetRetry] Actor 0x{:08X} '{}' (0x{:08X}) 3D not attached yet — scheduling up to {} retries (~500 ms)",
@@ -2747,7 +2880,7 @@ namespace DynamicHelmetHair
 					CancelHelmetRetry(track);
 				}
 			}
-			HairSolver::RestoreActorHair(actorID, discovery.dynamicShapes);
+			HairSolver::RestoreActorHair(actorID);
 			logs::warn(
 				"[HelmetRetry] Gave up after {} attempts — no helmet triangles extracted for actor 0x{:08X} '{}' (0x{:08X}); restored hair",
 				kMaxHelmetRetries,
