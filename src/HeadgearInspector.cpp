@@ -2548,7 +2548,9 @@ namespace DynamicHelmetHair
 				changed = track.activeHeadgearFormID != state.activeHeadgear->GetFormID() ||
 					track.activeHeadgear3DFingerprint != fp.hash || !track.headgearHiddenByExternalMod;
 				RestoreHoodCulledAccessories(track);
-				RehidePreviouslyUnhiddenHair(track, discovery.allGeoms);
+				// Don't re-hide the hair we unhid: the engine already re-evaluated hair visibility when it attached
+				// the replacement model. Dynamic Armor Variants variants such as Helmet Toggle 2 / Dynamic Lowered
+				// Hoods use overrideHead=showAll, and re-hiding there left the character bald with the hood lowered.
 				ClearUnhiddenRecords(track);
 				ClearTrackedHairGeoms(track);
 				CancelHelmetRetry(track);
@@ -2647,9 +2649,11 @@ namespace DynamicHelmetHair
 		std::uint32_t dismemberCount = 0;
 		std::uint32_t unculledCount = 0;
 		std::uint32_t culledAccessories = 0;
+		RE::FormID    previousHeadgearID = 0;  // headgear the current hair fit (if any) was built for
 		{
 			std::scoped_lock lock(g_trackerMutex);
 			auto&            track = g_actorTrackers[actorID];
+			previousHeadgearID = track.activeHeadgearFormID;
 			track.activeHeadgearFormID = state.activeHeadgear->GetFormID();
 			track.activeHeadgear3DFingerprint = gear3D.hash;
 			if (!preHoodCullMode) {
@@ -2898,6 +2902,20 @@ namespace DynamicHelmetHair
 		}
 
 		if (!fromHelmetRetry) {
+			// The solver bails out before touching the hair when the new headgear has no triangles yet, so a fit
+			// built for different headgear (e.g. a hood's trim when switching to a helmet) would stay on the hair
+			// for the whole retry window. Helmet Toggle 2 hides a newly equipped helmet straight away, so this
+			// window can last until the retries give up. Drop that stale fit now.
+			if (previousHeadgearID != 0 && previousHeadgearID != state.activeHeadgear->GetFormID()) {
+				HairSolver::RestoreActorHair(actorID);
+				if (Settings::IsDebugLogging()) {
+					logs::info(
+						"  [HelmetRetry] Actor 0x{:08X} dropped hair fit from previous headgear 0x{:08X} while waiting for '{}' 3D",
+						actorID,
+						previousHeadgearID,
+						SafeStr(state.activeHeadgear->GetName()));
+				}
+			}
 			if (Settings::IsDebugLogging()) {
 				logs::info(
 					"  [HelmetRetry] Actor 0x{:08X} '{}' (0x{:08X}) 3D not attached yet — scheduling up to {} retries (~500 ms)",
