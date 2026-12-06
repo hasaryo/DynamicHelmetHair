@@ -112,14 +112,14 @@ namespace DynamicHelmetHair::SMFMenu
 				Settings::SetRimFeatherHeight(rimFeather);
 				fittingChanged = true;
 			}
-			HelpText("How far below the helmet rim hair stays tucked before easing back out (default: 1.80).");
+			HelpText("Vertical transition band below the helmet rim for smooth hair exit (default: 1.80).");
 
 			float rimSlope = Settings::GetRimSlopeFactor();
 			if (ImGuiMCP::SliderFloat("Rim Slope Factor", &rimSlope, 0.0f, 5.0f, "%.2f")) {
 				Settings::SetRimSlopeFactor(rimSlope);
 				fittingChanged = true;
 			}
-			HelpText("How gradually hair eases back out below the rim and across helmet gaps/horns. Lower frees ponytails sooner (default: 1.80).");
+			HelpText("Controls how smoothly long hair and ponytails transition out below the rim (default: 1.80).");
 
 			if (fittingChanged) {
 				HeadgearInspector::RefreshAllActiveActors();
