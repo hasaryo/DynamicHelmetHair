@@ -21,7 +21,6 @@
 #include <cstring>
 #include <limits>
 #include <mutex>
-#include <queue>
 #include <shared_mutex>
 #include <string_view>
 #include <thread>
@@ -35,8 +34,6 @@ namespace DynamicHelmetHair::HairSolver
 		constexpr float kMinRayDist = 1.0f;
 		constexpr float kMinHitDist = 1.5f;
 		constexpr float kMinRadius = 2.0f;
-		constexpr float kTwoPi = 6.28318530717958647692f;
-		constexpr float kHalfPi = 1.57079632679489661923f;
 
 		const char* SafeStr(const char* a_str)
 		{
@@ -700,10 +697,6 @@ namespace DynamicHelmetHair::HairSolver
 			};
 
 			for (const auto attr : kOtherAttrs) {
-				// Offsets of absent attributes are not meaningful; only present ones bound the position slot.
-				if (!a_vdesc.HasFlag(static_cast<RE::BSGraphics::Vertex::Flags>(1u << static_cast<std::uint32_t>(attr)))) {
-					continue;
-				}
 				const std::uint32_t off = a_vdesc.GetAttributeOffset(attr);
 				if (off > posOff && off < nextOff) {
 					nextOff = off;
@@ -711,21 +704,6 @@ namespace DynamicHelmetHair::HairSolver
 			}
 
 			return (nextOff > posOff) ? (nextOff - posOff) : 0u;
-		}
-
-		// The measured slot width is authoritative: an 8-byte slot holds half-float x/y/z/w even on a
-		// VF_SKINNED shape, and reading 12 bytes as floats would run into the next attribute (UVs).
-		// Only when the width cannot be measured fall back to the vertex-format flags.
-		bool IsFloatPositionLayout(const RE::BSGraphics::VertexDesc& a_vdesc, std::uint32_t a_posByteWidth)
-		{
-			if (a_posByteWidth >= 12) {
-				return true;
-			}
-			if (a_posByteWidth >= 6) {
-				return false;
-			}
-			return a_vdesc.HasFlag(RE::BSGraphics::Vertex::VF_FULLPREC) ||
-			       a_vdesc.HasFlag(RE::BSGraphics::Vertex::VF_SKINNED);
 		}
 
 		// Returns a_idxCount shape-global vertex indices for one skin partition, or an empty vector when
@@ -832,7 +810,10 @@ namespace DynamicHelmetHair::HairSolver
 
 				const std::uint32_t posOff = vdesc.GetAttributeOffset(RE::BSGraphics::Vertex::VA_POSITION);
 				const std::uint32_t posByteWidth = ComputePositionByteWidth(vdesc, actualStride);
-				const bool          isFloatPos = IsFloatPositionLayout(vdesc, posByteWidth);
+				const bool          isFloatPos =
+					vdesc.HasFlag(RE::BSGraphics::Vertex::VF_FULLPREC) ||
+					vdesc.HasFlag(RE::BSGraphics::Vertex::VF_SKINNED) ||
+					posByteWidth >= 12;
 
 				if ((isFloatPos && posOff + 12 > actualStride) || (!isFloatPos && posOff + 6 > actualStride)) {
 					logs::warn(
@@ -1263,337 +1244,97 @@ namespace DynamicHelmetHair::HairSolver
 			return false;
 		}
 
-		// Helmet envelope over the solver's ray directions. Rays start on the skull axis: from O itself
-		// above O.z (spherical) and horizontally from (O.x, O.y, z) below O.z (cylindrical). Each cell
-		// holds the distance to the first helmet surface along its ray. The envelope is that field made
-		// slope-limited over the head surface, a distance transform:
-		//     envelope(c) = min over c' of hit(c') + slope * surfaceDistance(c, c')
-		// Hair is fitted against the envelope rather than against raw per-vertex hits, so:
-		//  - rays that slip through gaps (eye slits, gaps between fins or spikes) or that only meet a
-		//    protrusion far out (horns, crests, wings) inherit the nearby shell distance plus a bounded
-		//    slope, instead of leaving neighbouring hair unfitted and stretching the mesh between them;
-		//  - below the lower rim the limit eases outward at the same slope, so hair hanging well clear of
-		//    the helmet (ponytails, long back hair) is no longer dragged onto a vertical cylinder.
-		struct HelmetEnvelope
+		struct AzimuthalRimProfile
 		{
-			static constexpr std::uint32_t kAzBins = 180;          // 2 degrees per column
-			static constexpr std::uint32_t kElevRows = 45;         // 2 degrees per row, 0..90 above O.z
-			static constexpr float         kZStep = 0.5f;          // row height below O.z
-			static constexpr float         kRefRadius = 8.0f;      // radius at which angular steps are measured
-			static constexpr float         kBelowRimExtent = 32.0f;  // rows kept below the helmet's lowest point
-			static constexpr std::uint32_t kMaxLowerRows = 320;
-			static constexpr float         kNoHit = 1.0e4f;
-
-			RE::NiPoint3       origin;
-			std::uint32_t      lowerRows{ 0 };
-			std::uint32_t      rows{ 0 };
-			std::vector<float> rawHit;
-			std::vector<float> envelope;
-			std::uint32_t      hitCells{ 0 };
-			bool               valid{ false };
-
-			static constexpr float AzStep() noexcept { return kTwoPi / static_cast<float>(kAzBins); }
-			static constexpr float ElevStep() noexcept { return kHalfPi / static_cast<float>(kElevRows); }
-
-			[[nodiscard]] std::size_t Cell(std::uint32_t a_row, std::uint32_t a_az) const noexcept
-			{
-				return static_cast<std::size_t>(a_row) * kAzBins + a_az;
-			}
-
-			[[nodiscard]] bool IsUpper(std::uint32_t a_row) const noexcept { return a_row >= lowerRows; }
-
-			[[nodiscard]] float RowElevation(std::uint32_t a_row) const noexcept
-			{
-				return (static_cast<float>(a_row - lowerRows) + 0.5f) * ElevStep();
-			}
-
-			[[nodiscard]] float RowZ(std::uint32_t a_row) const noexcept
-			{
-				return origin.z - (static_cast<float>(lowerRows) - 0.5f - static_cast<float>(a_row)) * kZStep;
-			}
-
-			// Surface length of one azimuth step on this row.
-			[[nodiscard]] float HorizontalStep(std::uint32_t a_row) const noexcept
-			{
-				if (IsUpper(a_row)) {
-					return (std::max)(kRefRadius * std::cos(RowElevation(a_row)) * AzStep(), 1e-3f);
-				}
-				return kRefRadius * AzStep();
-			}
-
-			// Surface length between row a_row and row a_row + 1.
-			[[nodiscard]] float VerticalStep(std::uint32_t a_row) const noexcept
-			{
-				const float upperStep = kRefRadius * ElevStep();
-				if (a_row + 1 < lowerRows) {
-					return kZStep;
-				}
-				if (a_row >= lowerRows) {
-					return upperStep;
-				}
-				return 0.5f * (kZStep + upperStep);
-			}
-
-			void CellRay(std::uint32_t a_row, std::uint32_t a_az, RE::NiPoint3& a_outOrigin, RE::NiPoint3& a_outDir) const noexcept
-			{
-				const float az = (static_cast<float>(a_az) + 0.5f) * AzStep();
-				if (IsUpper(a_row)) {
-					const float elev = RowElevation(a_row);
-					const float c = std::cos(elev);
-					a_outOrigin = origin;
-					a_outDir = RE::NiPoint3(c * std::cos(az), c * std::sin(az), std::sin(elev));
-				} else {
-					a_outOrigin = RE::NiPoint3(origin.x, origin.y, RowZ(a_row));
-					a_outDir = RE::NiPoint3(std::cos(az), std::sin(az), 0.0f);
-				}
-			}
-
-			struct Ray
-			{
-				RE::NiPoint3 rayOrigin;
-				RE::NiPoint3 dir;
-				float        dist{ 0.0f };
-				float        azF{ 0.0f };
-				float        rowF{ 0.0f };
-			};
-
-			// The same continuous ray model the cells use: spherical above O.z, horizontal below it.
-			[[nodiscard]] bool MakeRay(const RE::NiPoint3& a_vHead, Ray& a_out) const noexcept
-			{
-				a_out.rayOrigin = RE::NiPoint3(origin.x, origin.y, (std::min)(origin.z, a_vHead.z));
-				const RE::NiPoint3 vec = a_vHead - a_out.rayOrigin;
-				a_out.dist = vec.Length();
-				if (a_out.dist < kMinRayDist || rows == 0) {
-					return false;
-				}
-				a_out.dir = vec / a_out.dist;
-
-				const float dx = a_vHead.x - origin.x;
-				const float dy = a_vHead.y - origin.y;
-				float       az = std::atan2(dy, dx);
-				if (az < 0.0f) {
-					az += kTwoPi;
-				}
-				a_out.azF = az / AzStep() - 0.5f;
-
-				float rowF = 0.0f;
-				if (a_vHead.z >= origin.z) {
-					const float horiz = std::sqrt(dx * dx + dy * dy);
-					const float elev = std::atan2(a_vHead.z - origin.z, horiz);
-					rowF = static_cast<float>(lowerRows) + elev / ElevStep() - 0.5f;
-				} else {
-					rowF = static_cast<float>(lowerRows) - 0.5f - (origin.z - a_vHead.z) / kZStep;
-				}
-				a_out.rowF = std::clamp(rowF, 0.0f, static_cast<float>(rows - 1));
-				return true;
-			}
-
-			[[nodiscard]] float Sample(const std::vector<float>& a_field, float a_azF, float a_rowF) const noexcept
-			{
-				const float   azFloor = std::floor(a_azF);
-				const float   fa = a_azF - azFloor;
-				constexpr int kBins = static_cast<int>(kAzBins);
-				const int     a0 = ((static_cast<int>(azFloor) % kBins) + kBins) % kBins;
-				const int     a1 = (a0 + 1) % kBins;
-
-				const float         rowFloor = std::floor(a_rowF);
-				const float         fr = a_rowF - rowFloor;
-				const std::uint32_t r0 = static_cast<std::uint32_t>(rowFloor);
-				const std::uint32_t r1 = (std::min)(r0 + 1, rows - 1);
-
-				const float v00 = a_field[Cell(r0, static_cast<std::uint32_t>(a0))];
-				const float v01 = a_field[Cell(r0, static_cast<std::uint32_t>(a1))];
-				const float v10 = a_field[Cell(r1, static_cast<std::uint32_t>(a0))];
-				const float v11 = a_field[Cell(r1, static_cast<std::uint32_t>(a1))];
-				const float lo = v00 + (v01 - v00) * fa;
-				const float hi = v10 + (v11 - v10) * fa;
-				return lo + (hi - lo) * fr;
-			}
+			static constexpr std::size_t kBins = 180;
+			std::array<float, kBins>     rimZ{};
+			std::array<float, kBins>     rimT{};
+			std::array<bool, kBins>      hasRim{};
+			bool                         valid{ false };
 		};
 
-		// a_holdHeight keeps hair tucked at the rim distance for that many units below each column's
-		// lowest helmet hit before the envelope starts easing out. a_slope is the radial growth allowed
-		// per unit of head-surface distance.
-		HelmetEnvelope BuildHelmetEnvelope(
+		std::size_t AzimuthToBin(float a_dx, float a_dy) noexcept
+		{
+			constexpr float kTwoPi = 6.28318530717958647692f;
+			float           angle = std::atan2(a_dy, a_dx);
+			if (angle < 0.0f) {
+				angle += kTwoPi;
+			}
+			const float scaled = angle * (static_cast<float>(AzimuthalRimProfile::kBins) / kTwoPi);
+			auto        bin = static_cast<std::size_t>(scaled);
+			if (bin >= AzimuthalRimProfile::kBins) {
+				bin = AzimuthalRimProfile::kBins - 1;
+			}
+			return bin;
+		}
+
+		AzimuthalRimProfile BuildAzimuthalRimProfile(
 			const HelmetBVH&    a_helmetBVH,
 			const RE::NiPoint3& a_origin,
-			const AABB&         a_helmetAABB,
-			float               a_holdHeight,
-			float               a_slope,
-			bool                a_debugLog)
+			const AABB&         a_helmetAABB)
 		{
-			using Env = HelmetEnvelope;
-
-			Env env;
-			env.origin = a_origin;
-			if (a_helmetBVH.Empty() || !a_helmetAABB.IsValid()) {
-				return env;
+			AzimuthalRimProfile profile;
+			if (a_helmetBVH.Empty() || !a_helmetAABB.IsValid() || a_helmetAABB.min.z >= a_origin.z) {
+				return profile;
 			}
 
-			const auto startTime = std::chrono::steady_clock::now();
+			constexpr float       kTwoPi = 6.28318530717958647692f;
+			constexpr std::size_t kZSteps = 28;
+			const float           zMin = a_helmetAABB.min.z;
+			const float           zMax = a_origin.z;
 
-			const float zBottom = (std::min)(a_helmetAABB.min.z, a_origin.z) - Env::kBelowRimExtent;
-			const auto  lowerRowsF = std::ceil((a_origin.z - zBottom) / Env::kZStep);
-			env.lowerRows = static_cast<std::uint32_t>(std::clamp(lowerRowsF, 1.0f, static_cast<float>(Env::kMaxLowerRows)));
-			env.rows = env.lowerRows + Env::kElevRows;
-			env.rawHit.assign(static_cast<std::size_t>(env.rows) * Env::kAzBins, Env::kNoHit);
+			for (std::size_t b = 0; b < AzimuthalRimProfile::kBins; ++b) {
+				const float        angle = (static_cast<float>(b) + 0.5f) * (kTwoPi / static_cast<float>(AzimuthalRimProfile::kBins));
+				const RE::NiPoint3 dir(std::cos(angle), std::sin(angle), 0.0f);
 
-			// Rows whose horizontal ray lies entirely below the helmet cannot hit it.
-			const float         zCastMin = a_helmetAABB.min.z - Env::kZStep;
-			std::uint32_t       firstCastRow = 0;
-			while (firstCastRow < env.lowerRows && env.RowZ(firstCastRow) < zCastMin) {
-				++firstCastRow;
-			}
-			const std::uint32_t castRows = env.rows - firstCastRow;
-
-			const auto castRow = [&](std::uint32_t a_row) {
-				for (std::uint32_t a = 0; a < Env::kAzBins; ++a) {
-					RE::NiPoint3 rayOrig;
-					RE::NiPoint3 dir;
-					env.CellRay(a_row, a, rayOrig, dir);
-					float hitT = 0.0f;
+				for (std::size_t s = 0; s < kZSteps; ++s) {
+					const float frac = static_cast<float>(s) / static_cast<float>(kZSteps - 1);
+					const float z = zMin + frac * (zMax - zMin);
+					const RE::NiPoint3 rayOrig(a_origin.x, a_origin.y, z);
+					float              hitT = 0.0f;
 					if (a_helmetBVH.IntersectClosest(rayOrig, dir, kMinHitDist, 64.0f, hitT)) {
-						env.rawHit[env.Cell(a_row, a)] = hitT;
-					}
-				}
-			};
-
-			std::size_t threadCount = 1;
-			if (castRows * Env::kAzBins >= 4000) {
-				const std::size_t hw = static_cast<std::size_t>(std::thread::hardware_concurrency());
-				threadCount = (std::min)((std::max)(std::size_t{ 1 }, hw / 2), std::size_t{ 6 });
-			}
-			if (threadCount > 1) {
-				std::atomic<std::uint32_t> nextRow{ firstCastRow };
-				const auto                 workerLoop = [&]() {
-					for (;;) {
-						const std::uint32_t r = nextRow.fetch_add(1, std::memory_order_relaxed);
-						if (r >= env.rows) {
-							break;
-						}
-						castRow(r);
-					}
-				};
-				std::vector<std::thread> workers;
-				workers.reserve(threadCount - 1);
-				for (std::size_t t = 1; t < threadCount; ++t) {
-					workers.emplace_back(workerLoop);
-				}
-				workerLoop();
-				for (auto& w : workers) {
-					w.join();
-				}
-			} else {
-				for (std::uint32_t r = firstCastRow; r < env.rows; ++r) {
-					castRow(r);
-				}
-			}
-
-			for (const float h : env.rawHit) {
-				if (h < Env::kNoHit) {
-					++env.hitCells;
-				}
-			}
-			if (env.hitCells == 0) {
-				return env;
-			}
-
-			// Seeds: raw hits, plus each column's rim distance held for a_holdHeight below its lowest hit.
-			std::vector<float> seed = env.rawHit;
-			const auto         holdRows = static_cast<std::uint32_t>((std::max)(0.0f, std::round(a_holdHeight / Env::kZStep)));
-			if (holdRows > 0) {
-				for (std::uint32_t a = 0; a < Env::kAzBins; ++a) {
-					std::uint32_t rimRow = env.rows;
-					for (std::uint32_t r = 0; r < env.rows; ++r) {
-						if (env.rawHit[env.Cell(r, a)] < Env::kNoHit) {
-							rimRow = r;
-							break;
-						}
-					}
-					if (rimRow == env.rows || rimRow == 0) {
-						continue;
-					}
-					const float         rimDist = env.rawHit[env.Cell(rimRow, a)];
-					const std::uint32_t stop = rimRow > holdRows ? rimRow - holdRows : 0;
-					for (std::uint32_t r = stop; r < rimRow; ++r) {
-						seed[env.Cell(r, a)] = rimDist;
+						profile.rimZ[b] = z;
+						profile.rimT[b] = hitT;
+						profile.hasRim[b] = true;
+						profile.valid = true;
+						break;
 					}
 				}
 			}
 
-			// Exact slope-limited distance transform over the 8-connected cell grid (azimuth wraps).
-			env.envelope = std::move(seed);
-			using QItem = std::pair<float, std::uint32_t>;
-			std::priority_queue<QItem, std::vector<QItem>, std::greater<QItem>> queue;
-			for (std::uint32_t c = 0; c < static_cast<std::uint32_t>(env.envelope.size()); ++c) {
-				if (env.envelope[c] < Env::kNoHit) {
-					queue.emplace(env.envelope[c], c);
-				}
+			if (!profile.valid) {
+				return profile;
 			}
 
-			std::vector<float> hStep(env.rows);
-			for (std::uint32_t r = 0; r < env.rows; ++r) {
-				hStep[r] = env.HorizontalStep(r);
-			}
-
-			while (!queue.empty()) {
-				const auto [d, c] = queue.top();
-				queue.pop();
-				if (d > env.envelope[c]) {
+			// 1 circular smoothing pass preserving sharp step-downs (>= 2.5 units)
+			std::array<float, AzimuthalRimProfile::kBins> smoothZ = profile.rimZ;
+			std::array<float, AzimuthalRimProfile::kBins> smoothT = profile.rimT;
+			for (std::size_t b = 0; b < AzimuthalRimProfile::kBins; ++b) {
+				if (!profile.hasRim[b]) {
 					continue;
 				}
-				const std::uint32_t r = c / Env::kAzBins;
-				const std::uint32_t a = c % Env::kAzBins;
-				for (int dr = -1; dr <= 1; ++dr) {
-					if ((dr < 0 && r == 0) || (dr > 0 && r + 1 >= env.rows)) {
-						continue;
-					}
-					const std::uint32_t nr = static_cast<std::uint32_t>(static_cast<int>(r) + dr);
-					const float         v = dr == 0 ? 0.0f : env.VerticalStep((std::min)(r, nr));
-					const float         h = dr == 0 ? hStep[r] : 0.5f * (hStep[r] + hStep[nr]);
-					for (int da = -1; da <= 1; ++da) {
-						if (dr == 0 && da == 0) {
-							continue;
-						}
-						constexpr int       kBins = static_cast<int>(Env::kAzBins);
-						const std::uint32_t na = static_cast<std::uint32_t>((static_cast<int>(a) + da + kBins) % kBins);
-						const float         hLen = da == 0 ? 0.0f : h;
-						const float         len = std::sqrt(hLen * hLen + v * v);
-						const std::size_t   nc = env.Cell(nr, na);
-						const float         cand = d + a_slope * len;
-						if (cand < env.envelope[nc]) {
-							env.envelope[nc] = cand;
-							queue.emplace(cand, static_cast<std::uint32_t>(nc));
-						}
-					}
+				const std::size_t prev = (b + AzimuthalRimProfile::kBins - 1) % AzimuthalRimProfile::kBins;
+				const std::size_t next = (b + 1) % AzimuthalRimProfile::kBins;
+				float             sumZ = profile.rimZ[b] * 2.0f;
+				float             sumT = profile.rimT[b] * 2.0f;
+				float             weight = 2.0f;
+				if (profile.hasRim[prev] && std::abs(profile.rimZ[b] - profile.rimZ[prev]) < 2.5f) {
+					sumZ += profile.rimZ[prev];
+					sumT += profile.rimT[prev];
+					weight += 1.0f;
 				}
-			}
-
-			env.valid = true;
-
-			if (a_debugLog) {
-				std::uint32_t eased = 0;
-				for (std::size_t c = 0; c < env.envelope.size(); ++c) {
-					if (env.envelope[c] < env.rawHit[c] - 0.05f) {
-						++eased;
-					}
+				if (profile.hasRim[next] && std::abs(profile.rimZ[b] - profile.rimZ[next]) < 2.5f) {
+					sumZ += profile.rimZ[next];
+					sumT += profile.rimT[next];
+					weight += 1.0f;
 				}
-				const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - startTime).count();
-				logs::info(
-					"  [HairSolver] Envelope: {}x{} cells ({} lower rows, {} cast), hit={} eased={} | slope={:.2f} hold={:.2f} | {} thread(s) in {:.2f} ms",
-					env.rows,
-					Env::kAzBins,
-					env.lowerRows,
-					castRows,
-					env.hitCells,
-					eased,
-					a_slope,
-					a_holdHeight,
-					threadCount,
-					ms);
+				smoothZ[b] = sumZ / weight;
+				smoothT[b] = sumT / weight;
 			}
+			profile.rimZ = smoothZ;
+			profile.rimT = smoothT;
 
-			return env;
+			return profile;
 		}
 
 		struct VertexPushResult
@@ -1601,69 +1342,107 @@ namespace DynamicHelmetHair::HairSolver
 			RE::NiPoint3 newHeadPos;
 			float        pushDist{ 0.0f };
 			bool         pushed{ false };
-			bool         eased{ false };
+			bool         feathered{ false };
 			bool         skullClamped{ false };
 		};
 
-		// Width of the band just inside the limit into which out-of-bounds hair is compressed. Mapping
-		// everything past the limit onto one radius flattened layered hair into a single z-fighting sheet;
-		// the soft knee keeps the layers in their original order.
-		constexpr float kSoftBand = 1.0f;
-
 		VertexPushResult EvaluateVertexPush(
-			const RE::NiPoint3&   a_vHead,
-			const HelmetEnvelope& a_envelope,
-			const HelmetBVH&      a_headBVH,
-			float                 a_activeMargin)
+			const RE::NiPoint3&        a_vHead,
+			const RE::NiPoint3&        a_origin,
+			const HelmetBVH&           a_helmetBVH,
+			const HelmetBVH&           a_headBVH,
+			const AzimuthalRimProfile& a_rimProfile,
+			float                      a_activeMargin,
+			float                      a_rimFeatherHeight,
+			float                      a_rimSlopeFactor)
 		{
 			VertexPushResult res;
-			if (!a_envelope.valid) {
+
+			// Continuous capsule-axis ray origin: spherical above O.z, horizontal cylindrical below O.z
+			const RE::NiPoint3 rayOrigin(a_origin.x, a_origin.y, (std::min)(a_origin.z, a_vHead.z));
+			const RE::NiPoint3 vec = a_vHead - rayOrigin;
+			const float        distV = vec.Length();
+			if (distV < kMinRayDist) {
 				return res;
 			}
 
-			HelmetEnvelope::Ray ray;
-			if (!a_envelope.MakeRay(a_vHead, ray)) {
+			const RE::NiPoint3 dir = vec / distV;
+			float              hitT = 0.0f;
+			if (a_helmetBVH.IntersectClosest(rayOrigin, dir, kMinHitDist, distV + a_activeMargin, hitT)) {
+				if (distV > hitT - a_activeMargin) {
+					float targetDist = std::clamp(hitT - a_activeMargin, kMinRadius, distV);
+
+					float      tHeadMax = 0.0f;
+					const bool hasHeadHit = !a_headBVH.Empty() &&
+					                        a_headBVH.IntersectFarthest(rayOrigin, dir, kMinHitDist, 64.0f, tHeadMax);
+					if (hasHeadHit && distV >= tHeadMax && hitT > tHeadMax + 0.08f) {
+						const float safeFloor = (std::min)(tHeadMax + 0.05f, hitT - 0.08f);
+						const float clampedFloor = (std::min)(safeFloor, distV);
+						if (targetDist < clampedFloor) {
+							targetDist = clampedFloor;
+							res.skullClamped = true;
+						}
+					}
+
+					const float pushDist = distV - targetDist;
+					if (pushDist > 1e-4f) {
+						res.newHeadPos = rayOrigin + dir * targetDist;
+						res.pushDist = pushDist;
+						res.pushed = true;
+					}
+				}
 				return res;
 			}
 
-			const float hit = a_envelope.Sample(a_envelope.envelope, ray.azF, ray.rowF);
-			if (hit >= 0.5f * HelmetEnvelope::kNoHit) {
-				return res;
-			}
-			const float limit = (std::max)(hit - a_activeMargin, kMinRadius);
-			if (ray.dist <= limit - kSoftBand) {
-				return res;
+			// Azimuthal rim profile + slope-limited feathering below helmet rim (Open Helmet mode only)
+			if (a_rimProfile.valid && a_vHead.z < a_origin.z) {
+				const std::size_t bin = AzimuthToBin(a_vHead.x - a_origin.x, a_vHead.y - a_origin.y);
+				if (a_rimProfile.hasRim[bin] && a_vHead.z < a_rimProfile.rimZ[bin]) {
+					const float dz = a_rimProfile.rimZ[bin] - a_vHead.z;
+					const float rimT = a_rimProfile.rimT[bin];
+
+					float      tHeadMax = 0.0f;
+					const bool hasHeadHit = !a_headBVH.Empty() &&
+					                        a_headBVH.IntersectFarthest(rayOrigin, dir, kMinHitDist, 64.0f, tHeadMax);
+
+					float targetAtRim = std::clamp(rimT - a_activeMargin, kMinRadius, distV);
+					if (hasHeadHit && distV >= tHeadMax) {
+						if (rimT > tHeadMax + 0.08f) {
+							const float rimFloor = (std::min)(tHeadMax + 0.05f, rimT - 0.08f);
+							targetAtRim = (std::min)((std::max)(targetAtRim, rimFloor), distV);
+						}
+						targetAtRim = (std::min)((std::max)(targetAtRim, tHeadMax + 0.05f), distV);
+					}
+
+					const float pushAtRim = distV - targetAtRim;
+					if (pushAtRim > 0.0f) {
+						const float featherH = std::clamp(
+							(std::max)(a_rimFeatherHeight, pushAtRim * a_rimSlopeFactor),
+							a_rimFeatherHeight,
+							24.0f);
+						if (featherH > 1e-4f && dz < featherH) {
+							const float u = dz / featherH;
+							const float alpha = 1.0f - (3.0f * u * u - 2.0f * u * u * u);
+							float       newDist = distV - alpha * pushAtRim;
+							if (hasHeadHit && distV >= tHeadMax) {
+								const float neckFloor = (std::min)(tHeadMax + 0.05f, distV);
+								if (newDist < neckFloor) {
+									newDist = neckFloor;
+									res.skullClamped = true;
+								}
+							}
+							const float pushDist = distV - newDist;
+							if (pushDist > 1e-4f) {
+								res.newHeadPos = rayOrigin + dir * newDist;
+								res.pushDist = pushDist;
+								res.pushed = true;
+								res.feathered = true;
+							}
+						}
+					}
+				}
 			}
 
-			// Never pull hair inside the skull/neck: floor at the head mesh's far surface along this ray.
-			float      tHeadMax = 0.0f;
-			const bool hasHeadHit = !a_headBVH.Empty() &&
-			                        a_headBVH.IntersectFarthest(ray.rayOrigin, ray.dir, kMinHitDist, 64.0f, tHeadMax);
-			float floorDist = kMinRadius;
-			if (hasHeadHit && ray.dist >= tHeadMax && hit > tHeadMax + 0.08f) {
-				floorDist = (std::min)(tHeadMax + 0.05f, hit - 0.08f);
-			}
-
-			const float band = std::clamp((limit - floorDist) * 0.5f, 0.0f, kSoftBand);
-			const float knee = limit - band;
-			if (ray.dist <= knee) {
-				return res;
-			}
-
-			float target = band > 1e-3f ? knee + band * (1.0f - std::exp(-(ray.dist - knee) / band)) : limit;
-			if (target < floorDist) {
-				target = floorDist;
-				res.skullClamped = true;
-			}
-			target = (std::min)(target, ray.dist);
-
-			const float pushDist = ray.dist - target;
-			if (pushDist > 1e-4f) {
-				res.newHeadPos = ray.rayOrigin + ray.dir * target;
-				res.pushDist = pushDist;
-				res.pushed = true;
-				res.eased = a_envelope.Sample(a_envelope.rawHit, ray.azF, ray.rowF) > hit + 0.05f;
-			}
 			return res;
 		}
 
@@ -1797,7 +1576,10 @@ namespace DynamicHelmetHair::HairSolver
 
 						const std::uint32_t posOff = vdesc.GetAttributeOffset(RE::BSGraphics::Vertex::VA_POSITION);
 						const std::uint32_t posByteWidth = ComputePositionByteWidth(vdesc, actualStride);
-						const bool          isFloatPos = IsFloatPositionLayout(vdesc, posByteWidth);
+						const bool          isFloatPos =
+							vdesc.HasFlag(RE::BSGraphics::Vertex::VF_FULLPREC) ||
+							vdesc.HasFlag(RE::BSGraphics::Vertex::VF_SKINNED) ||
+							posByteWidth >= 12;
 
 						if ((isFloatPos && posOff + 12 > actualStride) || (!isFloatPos && posOff + 6 > actualStride)) {
 							continue;
@@ -2550,10 +2332,8 @@ namespace DynamicHelmetHair::HairSolver
 		}
 
 		const bool  activeHoodMode = detectedAsHood && (hoodModeSetting == 1);
-		// Hood mode culls hair below the hood instead of tucking it, so it gets no rim hold. The slope is
-		// matched to the steepest part of the old smoothstep feather (1.5 / fRimSlopeFactor).
-		const float rimHoldHeight = activeHoodMode ? 0.0f : Settings::GetRimFeatherHeight();
-		const float envelopeSlope = 1.5f / (std::max)(Settings::GetRimSlopeFactor(), 0.1f);
+		const float rimFeatherHeight = activeHoodMode ? 0.0f : Settings::GetRimFeatherHeight();
+		const float rimSlopeFactor = activeHoodMode ? 0.0f : Settings::GetRimSlopeFactor();
 
 		{
 			std::vector<std::pair<std::string, std::size_t>> prevStaticLogs;
@@ -2589,7 +2369,10 @@ namespace DynamicHelmetHair::HairSolver
 		HelmetBVH           headBVH;
 		std::size_t         headTriCount = 0;
 		const RE::NiPoint3  origin = BuildHeadContextInHeadSpace(a_actor, a_faceNode, helmetAABB, headBVH, headTriCount);
-		const HelmetEnvelope envelope = BuildHelmetEnvelope(bvh, origin, helmetAABB, rimHoldHeight, envelopeSlope, debugLog);
+		AzimuthalRimProfile rimProfile;
+		if (!activeHoodMode && (rimFeatherHeight > 0.0f || rimSlopeFactor > 0.0f)) {
+			rimProfile = BuildAzimuthalRimProfile(bvh, origin, helmetAABB);
+		}
 
 		// Prune any dynamic backups for shapes no longer present on this actor before solving
 		{
@@ -2666,7 +2449,7 @@ namespace DynamicHelmetHair::HairSolver
 			const float activeMargin = isSmp ? smpPushMargin : basePushMargin;
 
 			std::uint32_t pushedVerts = 0;
-			std::uint32_t easedVerts = 0;
+			std::uint32_t featheredVerts = 0;
 			std::uint32_t skullClampedVerts = 0;
 			std::uint32_t maxPushIdx = 0;
 			float         maxPushDist = 0.0f;
@@ -2675,14 +2458,18 @@ namespace DynamicHelmetHair::HairSolver
 				const RE::NiPoint3 V = skinToHeadBone * originalPositions[i];
 				const auto         push = EvaluateVertexPush(
 					V,
-					envelope,
+					origin,
+					bvh,
 					headBVH,
-					activeMargin);
+					rimProfile,
+					activeMargin,
+					rimFeatherHeight,
+					rimSlopeFactor);
 				if (push.pushed) {
 					solvedRaw[i] = headBoneToSkin * push.newHeadPos;
 					++pushedVerts;
-					if (push.eased) {
-						++easedVerts;
+					if (push.feathered) {
+						++featheredVerts;
 					}
 					if (push.skullClamped) {
 						++skullClampedVerts;
@@ -2742,11 +2529,11 @@ namespace DynamicHelmetHair::HairSolver
 			if (wrote) {
 				if (debugLog) {
 					logs::info(
-						"  [HairSolver] '{}': pushed {}/{} verts (eased={} skullClamped={}) | margin={:.2f} (smp={}) | maxPush={:.3f} | sentinelIdx={} | active={}",
+						"  [HairSolver] '{}': pushed {}/{} verts (feathered={} skullClamped={}) | margin={:.2f} (smp={}) | maxPush={:.3f} | sentinelIdx={} | active={}",
 						shapeName,
 						pushedVerts,
 						vertCount,
-						easedVerts,
+						featheredVerts,
 						skullClampedVerts,
 						activeMargin,
 						isSmp,
@@ -2788,7 +2575,7 @@ namespace DynamicHelmetHair::HairSolver
 					std::vector<std::uint8_t> deformedBytes;
 
 					std::uint32_t pushedVerts{ 0 };
-					std::uint32_t easedVerts{ 0 };
+					std::uint32_t featheredVerts{ 0 };
 					std::uint32_t skullClampedVerts{ 0 };
 					float         maxPushDist{ 0.0f };
 				};
@@ -2799,7 +2586,7 @@ namespace DynamicHelmetHair::HairSolver
 					std::uint32_t startVert{ 0 };
 					std::uint32_t endVert{ 0 };
 					std::uint32_t pushedVerts{ 0 };
-					std::uint32_t easedVerts{ 0 };
+					std::uint32_t featheredVerts{ 0 };
 					std::uint32_t skullClampedVerts{ 0 };
 					float         maxPushDist{ 0.0f };
 				};
@@ -2900,7 +2687,10 @@ namespace DynamicHelmetHair::HairSolver
 
 						const std::uint32_t posOff = vdesc.GetAttributeOffset(RE::BSGraphics::Vertex::VA_POSITION);
 						const std::uint32_t posByteWidth = ComputePositionByteWidth(vdesc, actualStride);
-						const bool          isFloatPos = IsFloatPositionLayout(vdesc, posByteWidth);
+						const bool          isFloatPos =
+							vdesc.HasFlag(RE::BSGraphics::Vertex::VF_FULLPREC) ||
+							vdesc.HasFlag(RE::BSGraphics::Vertex::VF_SKINNED) ||
+							posByteWidth >= 12;
 
 						if ((isFloatPos && posOff + 12 > actualStride) || (!isFloatPos && posOff + 6 > actualStride)) {
 							logs::warn(
@@ -2981,9 +2771,13 @@ namespace DynamicHelmetHair::HairSolver
 						const RE::NiPoint3 V = job.skinToHeadBone * RE::NiPoint3(x, y, z);
 						const auto         push = EvaluateVertexPush(
 							V,
-							envelope,
+							origin,
+							bvh,
 							headBVH,
-							job.activeMargin);
+							rimProfile,
+							job.activeMargin,
+							rimFeatherHeight,
+							rimSlopeFactor);
 						if (push.pushed) {
 							const RE::NiPoint3 vNewRaw = job.headBoneToSkin * push.newHeadPos;
 							if (job.isFloatPos) {
@@ -2999,8 +2793,8 @@ namespace DynamicHelmetHair::HairSolver
 								std::memcpy(vp + 4, &hz, sizeof(std::uint16_t));
 							}
 							++chunk.pushedVerts;
-							if (push.eased) {
-								++chunk.easedVerts;
+							if (push.feathered) {
+								++chunk.featheredVerts;
 							}
 							if (push.skullClamped) {
 								++chunk.skullClampedVerts;
@@ -3040,14 +2834,14 @@ namespace DynamicHelmetHair::HairSolver
 				for (const auto& chunk : chunks) {
 					auto& job = jobs[chunk.jobIndex];
 					job.pushedVerts += chunk.pushedVerts;
-					job.easedVerts += chunk.easedVerts;
+					job.featheredVerts += chunk.featheredVerts;
 					job.skullClampedVerts += chunk.skullClampedVerts;
 					job.maxPushDist = (std::max)(job.maxPushDist, chunk.maxPushDist);
 				}
 
 				// Phase 3 (Main Thread): Create D3D11 vertex buffers & swap pointers
 				std::uint32_t totalStaticPushed = 0;
-				std::uint32_t totalStaticEased = 0;
+				std::uint32_t totalStaticFeathered = 0;
 				std::uint32_t totalStaticSkullClamped = 0;
 				std::uint32_t staticSwappedBuffers = 0;
 
@@ -3102,17 +2896,17 @@ namespace DynamicHelmetHair::HairSolver
 					}
 
 					totalStaticPushed += job.pushedVerts;
-					totalStaticEased += job.easedVerts;
+					totalStaticFeathered += job.featheredVerts;
 					totalStaticSkullClamped += job.skullClampedVerts;
 					++staticSwappedBuffers;
 
 					if (debugLog) {
 						logs::info(
-							"  [HairSolver:Static] '{}': pushed {}/{} verts (eased={} skullClamped={}) | margin={:.2f} (smp={}) | maxPush={:.3f} | swapped {} partition(s) ({} bytes)",
+							"  [HairSolver:Static] '{}': pushed {}/{} verts (feathered={} skullClamped={}) | margin={:.2f} (smp={}) | maxPush={:.3f} | swapped {} partition(s) ({} bytes)",
 							job.shapeName,
 							job.pushedVerts,
 							job.vertCount,
-							job.easedVerts,
+							job.featheredVerts,
 							job.skullClampedVerts,
 							job.activeMargin,
 							job.isSmp,
@@ -3126,10 +2920,10 @@ namespace DynamicHelmetHair::HairSolver
 					const auto   staticEndTime = std::chrono::steady_clock::now();
 					const double staticMs = std::chrono::duration<double, std::milli>(staticEndTime - staticStartTime).count();
 					logs::info(
-						"  [HairSolver:Static] Summary: pushed {}/{} verts (eased={} skullClamped={}) across {} swapped VB(s) using {} thread(s) in {:.2f} ms",
+						"  [HairSolver:Static] Summary: pushed {}/{} verts (feathered={} skullClamped={}) across {} swapped VB(s) using {} thread(s) in {:.2f} ms",
 						totalStaticPushed,
 						totalStaticVerts,
-						totalStaticEased,
+						totalStaticFeathered,
 						totalStaticSkullClamped,
 						staticSwappedBuffers,
 						threadCount,
