@@ -109,6 +109,7 @@ foreach ($t in $Targets) {
     }
 
     $infoXml = Get-Content -Raw $FomodInfo
+    $infoXml = $infoXml -replace '<Version>[^<]*</Version>', "<Version>$Version</Version>"
     if ($label) {
         $infoXml = $infoXml -replace '<Name>Dynamic Helmet Hair</Name>', "<Name>Dynamic Helmet Hair ($label)</Name>"
     }
