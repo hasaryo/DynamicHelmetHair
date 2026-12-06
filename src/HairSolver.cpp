@@ -489,23 +489,58 @@ namespace DynamicHelmetHair::HairSolver
 			bool                                   hasActiveDeformation{ false };
 		};
 
+		// Buffer ownership for the swaps below. A TriShape's vertexBuffer/indexBuffer slot owns one COM reference
+		// to the buffer it points at, and the engine Release()s whatever is in the slot when it frees or rebuilds
+		// that TriShape. So every swap moves the slot's reference: the replacement gets an AddRef for the slot
+		// and the buffer it replaces gets a Release. Separately, each backup owns one reference to both buffers.
+		// Without the slot reference, the engine freeing the slot destroyed our buffer while the GPU could still
+		// read it, and our own Release() later hit freed memory.
+		//
+		// The TriShapes are a skin partition's buffData (or the geometry's rendererData), so the backup also holds
+		// the owning NiSkinPartition / geometry; the pointers are only dereferenced while their owner still lists them.
 		struct StaticHairVBBackup
 		{
 			std::string                            shapeName;
 			RE::NiPointer<RE::BSGeometry>          shapeRef;
+			RE::NiPointer<RE::NiSkinPartition>     partitionRef;
 			REX::W32::ID3D11Buffer*                origVB{ nullptr };
 			REX::W32::ID3D11Buffer*                deformedVB{ nullptr };
-			std::vector<RE::BSGraphics::TriShape*> patchedTriShapes;
+			std::vector<RE::BSGraphics::TriShape*> patchedTriShapes;  // only slots that were swapped to deformedVB
 		};
 
 		struct HairIBBackup
 		{
-			std::string                   shapeName;
-			RE::NiPointer<RE::BSGeometry> shapeRef;
-			REX::W32::ID3D11Buffer*       origIB{ nullptr };
-			REX::W32::ID3D11Buffer*       culledIB{ nullptr };
-			RE::BSGraphics::TriShape*     triShape{ nullptr };
+			std::string                        shapeName;
+			RE::NiPointer<RE::BSGeometry>      shapeRef;
+			RE::NiPointer<RE::NiSkinPartition> partitionRef;  // null when triShape is the geometry's rendererData
+			REX::W32::ID3D11Buffer*            origIB{ nullptr };
+			REX::W32::ID3D11Buffer*            culledIB{ nullptr };
+			RE::BSGraphics::TriShape*          triShape{ nullptr };
+			bool                               swapped{ false };  // the slot was switched to culledIB
 		};
+
+		// True while a_td is still owned by the partition (or, without one, is still the geometry's rendererData).
+		// If the engine freed or replaced it, it has already released its slot reference and the pointer may dangle.
+		bool IsTriShapeStillOwned(
+			const RE::BSGraphics::TriShape* a_td,
+			const RE::NiSkinPartition*      a_partition,
+			const RE::BSGeometry*           a_geom) noexcept
+		{
+			if (!a_td) {
+				return false;
+			}
+			if (a_partition) {
+				const auto*         parts = a_partition->partitions.data();
+				const std::uint32_t numParts = parts ? (std::min)(a_partition->numPartitions, 256u) : 0u;
+				for (std::uint32_t p = 0; p < numParts; ++p) {
+					if (parts[p].buffData == a_td) {
+						return true;
+					}
+				}
+				return false;
+			}
+			return a_geom && a_geom->GetGeometryRuntimeData().rendererData == a_td;
+		}
 
 		struct ActorSolverState
 		{
@@ -572,8 +607,14 @@ namespace DynamicHelmetHair::HairSolver
 			}
 			for (auto& entry : a_state.staticBackups) {
 				for (auto* td : entry.patchedTriShapes) {
-					if (td && td->vertexBuffer == entry.deformedVB) {
+					// Move the slot's reference back to origVB. If the engine replaced or freed this TriShape, it
+					// already released the slot's reference on deformedVB, so there is nothing to move.
+					if (entry.origVB && entry.deformedVB &&
+					    IsTriShapeStillOwned(td, entry.partitionRef.get(), entry.shapeRef.get()) &&
+					    td->vertexBuffer == entry.deformedVB) {
+						entry.origVB->AddRef();
 						td->vertexBuffer = entry.origVB;
+						entry.deformedVB->Release();
 					}
 					if (td) {
 						auto it = g_patchedStaticVBToActor.find(td);
@@ -591,6 +632,7 @@ namespace DynamicHelmetHair::HairSolver
 					entry.origVB = nullptr;
 				}
 				a_outLogs.emplace_back(std::move(entry.shapeName), entry.patchedTriShapes.size());
+				entry.partitionRef.reset();
 				entry.shapeRef.reset();
 			}
 			a_state.staticBackups.clear();
@@ -605,8 +647,14 @@ namespace DynamicHelmetHair::HairSolver
 				WarnIfOffMainThread("RestoreActorIBs", a_actorID);
 			}
 			for (auto& entry : a_state.ibBackups) {
-				if (entry.triShape && entry.triShape->indexBuffer == entry.culledIB) {
+				// Move the slot's reference back to origIB. If the engine replaced or freed this TriShape, it
+				// already released the slot's reference on culledIB, so there is nothing to move.
+				if (entry.swapped && entry.origIB && entry.culledIB &&
+				    IsTriShapeStillOwned(entry.triShape, entry.partitionRef.get(), entry.shapeRef.get()) &&
+				    entry.triShape->indexBuffer == entry.culledIB) {
+					entry.origIB->AddRef();
 					entry.triShape->indexBuffer = entry.origIB;
+					entry.culledIB->Release();
 				}
 				if (entry.triShape) {
 					auto it = g_patchedIBToActor.find(entry.triShape);
@@ -625,6 +673,7 @@ namespace DynamicHelmetHair::HairSolver
 				if (!entry.shapeName.empty()) {
 					a_outLogs.push_back(std::move(entry.shapeName));
 				}
+				entry.partitionRef.reset();
 				entry.shapeRef.reset();
 			}
 			a_state.ibBackups.clear();
@@ -1481,6 +1530,7 @@ namespace DynamicHelmetHair::HairSolver
 			struct IBTarget
 			{
 				RE::BSGraphics::TriShape* td{ nullptr };
+				const RE::NiSkinPartition* partition{ nullptr };  // owner of td, or null for rendererData
 				const std::uint16_t*      triList{ nullptr };
 				const std::uint16_t*      vertexMap{ nullptr };
 				std::uint16_t             partVerts{ 0 };
@@ -1513,14 +1563,14 @@ namespace DynamicHelmetHair::HairSolver
 						const auto& part = parts[p];
 						auto*       td = part.buffData;
 						if (td && td->indexBuffer && geomSeenTD.insert(td).second && seenTriShapes.insert(td).second) {
-							targets.push_back({ td, part.triList, part.vertexMap, part.vertices, part.triangles });
+							targets.push_back({ td, skinPart, part.triList, part.vertexMap, part.vertices, part.triangles });
 						}
 					}
 				}
 
 				if (auto* rd = geomData.rendererData;
 				    rd && rd->indexBuffer && geomSeenTD.insert(rd).second && seenTriShapes.insert(rd).second) {
-					targets.push_back({ rd, nullptr, nullptr, 0, 0 });
+					targets.push_back({ rd, nullptr, nullptr, nullptr, 0, 0 });
 				}
 
 				if (targets.empty()) {
@@ -1725,20 +1775,27 @@ namespace DynamicHelmetHair::HairSolver
 
 					{
 						std::scoped_lock lock(g_cacheMutex);
+
+						// The backup's own references: origIB gets one here, culledIB keeps the one CreateBuffer gave.
 						origIB->AddRef();
 
 						HairIBBackup ibBackup;
 						ibBackup.shapeName = shapeName;
 						ibBackup.shapeRef.reset(geom);
+						ibBackup.partitionRef.reset(const_cast<RE::NiSkinPartition*>(target.partition));
 						ibBackup.origIB = origIB;
 						ibBackup.culledIB = culledIB;
 						ibBackup.triShape = td;
 
 						if (td->indexBuffer == origIB) {
+							// Move the slot's reference from origIB to culledIB (see the ownership note at HairIBBackup).
+							culledIB->AddRef();
 							td->indexBuffer = culledIB;
+							origIB->Release();
+							ibBackup.swapped = true;
+							g_patchedIBToActor[td] = a_actorID;
 						}
 
-						g_patchedIBToActor[td] = a_actorID;
 						g_actorStates[a_actorID].ibBackups.push_back(std::move(ibBackup));
 					}
 
@@ -2559,6 +2616,7 @@ namespace DynamicHelmetHair::HairSolver
 				{
 					std::string                            shapeName;
 					RE::BSGeometry*                        geom{ nullptr };
+					const RE::NiSkinPartition*             skinPart{ nullptr };
 					REX::W32::ID3D11Buffer*                origVB{ nullptr };
 					REX::W32::D3D11_BUFFER_DESC            origDesc{};
 					std::vector<RE::BSGraphics::TriShape*> triShapes;
@@ -2705,6 +2763,7 @@ namespace DynamicHelmetHair::HairSolver
 						StaticHairJob job;
 						job.shapeName = shapeName;
 						job.geom = geom;
+						job.skinPart = skinPart;
 						job.origVB = origVB;
 						job.origDesc = origDesc;
 						job.triShapes = std::move(triShapes);
@@ -2876,18 +2935,25 @@ namespace DynamicHelmetHair::HairSolver
 
 					{
 						std::scoped_lock lock(g_cacheMutex);
+
+						// The backup's own references: origVB gets one here, deformedVB keeps the one CreateBuffer gave.
 						job.origVB->AddRef();
 
 						StaticHairVBBackup backup;
 						backup.shapeName = job.shapeName;
 						backup.shapeRef.reset(job.geom);
+						backup.partitionRef.reset(const_cast<RE::NiSkinPartition*>(job.skinPart));
 						backup.origVB = job.origVB;
 						backup.deformedVB = deformedVB;
-						backup.patchedTriShapes = job.triShapes;
 
 						for (auto* td : job.triShapes) {
 							if (td && td->vertexBuffer == job.origVB) {
+								// Move this slot's reference from origVB to deformedVB (see the ownership note at
+								// StaticHairVBBackup); several partitions can share one vertex buffer.
+								deformedVB->AddRef();
 								td->vertexBuffer = deformedVB;
+								job.origVB->Release();
+								backup.patchedTriShapes.push_back(td);
 								g_patchedStaticVBToActor[td] = actorID;
 							}
 						}
