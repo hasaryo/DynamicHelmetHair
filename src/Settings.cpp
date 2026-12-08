@@ -33,6 +33,16 @@ namespace DynamicHelmetHair::Settings
 		constexpr float        kDefaultSmpPushMargin = 1.15f;
 		constexpr float        kMinSmpPushMargin = 0.0f;
 		constexpr float        kMaxSmpPushMargin = 5.0f;
+		constexpr bool         kDefaultLockCoveredSmpHair = true;
+		constexpr float        kDefaultSmpLockBlendDistance = 3.0f;
+		constexpr float        kMinSmpLockBlendDistance = 0.0f;
+		constexpr float        kMaxSmpLockBlendDistance = 20.0f;
+		constexpr bool         kDefaultCullCoveredSmpHair = false;
+		constexpr float        kDefaultCoveredHairCullDepth = 1.0f;
+		constexpr float        kMinCoveredHairCullDepth = 0.0f;
+		constexpr float        kMaxCoveredHairCullDepth = 10.0f;
+		constexpr bool         kDefaultCloseEarOpenings = true;
+		constexpr bool         kDefaultHideHairOutsideHelmet = true;
 		constexpr float        kDefaultRimFeatherHeight = 1.8f;
 		constexpr float        kMinRimFeatherHeight = 0.0f;
 		constexpr float        kMaxRimFeatherHeight = 10.0f;
@@ -70,6 +80,12 @@ namespace DynamicHelmetHair::Settings
 		std::atomic<float>        g_maxNPCDistance{ kDefaultMaxNPCDistance };
 		std::atomic<float>        g_pushMargin{ kDefaultPushMargin };
 		std::atomic<float>        g_smpPushMargin{ kDefaultSmpPushMargin };
+		std::atomic<bool>         g_lockCoveredSmpHair{ kDefaultLockCoveredSmpHair };
+		std::atomic<float>        g_smpLockBlendDistance{ kDefaultSmpLockBlendDistance };
+		std::atomic<bool>         g_cullCoveredSmpHair{ kDefaultCullCoveredSmpHair };
+		std::atomic<float>        g_coveredHairCullDepth{ kDefaultCoveredHairCullDepth };
+		std::atomic<bool>         g_closeEarOpenings{ kDefaultCloseEarOpenings };
+		std::atomic<bool>         g_hideHairOutsideHelmet{ kDefaultHideHairOutsideHelmet };
 		std::atomic<float>        g_rimFeatherHeight{ kDefaultRimFeatherHeight };
 		std::atomic<float>        g_rimSlopeFactor{ kDefaultRimSlopeFactor };
 		std::atomic<std::int32_t> g_hoodHairMode{ kDefaultHoodHairMode };
@@ -268,6 +284,12 @@ namespace DynamicHelmetHair::Settings
 		float                    maxNPCDistance = kDefaultMaxNPCDistance;
 		float                    pushMargin = kDefaultPushMargin;
 		float                    smpPushMargin = kDefaultSmpPushMargin;
+		bool                     lockCoveredSmpHair = kDefaultLockCoveredSmpHair;
+		float                    smpLockBlendDistance = kDefaultSmpLockBlendDistance;
+		bool                     cullCoveredSmpHair = kDefaultCullCoveredSmpHair;
+		float                    coveredHairCullDepth = kDefaultCoveredHairCullDepth;
+		bool                     closeEarOpenings = kDefaultCloseEarOpenings;
+		bool                     hideHairOutsideHelmet = kDefaultHideHairOutsideHelmet;
 		float                    rimFeatherHeight = kDefaultRimFeatherHeight;
 		float                    rimSlopeFactor = kDefaultRimSlopeFactor;
 		std::int32_t             hoodHairMode = kDefaultHoodHairMode;
@@ -291,6 +313,12 @@ namespace DynamicHelmetHair::Settings
 			g_maxNPCDistance.store(maxNPCDistance, std::memory_order_release);
 			g_pushMargin.store(pushMargin, std::memory_order_release);
 			g_smpPushMargin.store(smpPushMargin, std::memory_order_release);
+			g_lockCoveredSmpHair.store(lockCoveredSmpHair, std::memory_order_release);
+			g_smpLockBlendDistance.store(smpLockBlendDistance, std::memory_order_release);
+			g_cullCoveredSmpHair.store(cullCoveredSmpHair, std::memory_order_release);
+			g_coveredHairCullDepth.store(coveredHairCullDepth, std::memory_order_release);
+			g_closeEarOpenings.store(closeEarOpenings, std::memory_order_release);
+			g_hideHairOutsideHelmet.store(hideHairOutsideHelmet, std::memory_order_release);
 			g_rimFeatherHeight.store(rimFeatherHeight, std::memory_order_release);
 			g_rimSlopeFactor.store(rimSlopeFactor, std::memory_order_release);
 			g_hoodHairMode.store(hoodHairMode, std::memory_order_release);
@@ -309,7 +337,7 @@ namespace DynamicHelmetHair::Settings
 				g_wigKeywordTokens.clear();
 			}
 			logs::info(
-				"INI not found at '{}'; using defaults (bEnabled={}, bEnableNPCs={}, bFollowersOnly={}, fMaxNPCDistance={:.0f}, fPushMargin={:.2f}, fSmpPushMargin={:.2f}, fRimFeatherHeight={:.2f}, fRimSlopeFactor={:.2f}, iHoodHairMode={}, fHoodDrapeThresholdZ={:.1f}, fHoodCutBottomOffsetZ={:.1f}, fHoodCutBackOffset=({:.1f},{:.1f}), fHoodCutFarBackOffsetY={:.1f}, bFixFSMPHairPhysics={}, bDebugLogging={})",
+				"INI not found at '{}'; using defaults (bEnabled={}, bEnableNPCs={}, bFollowersOnly={}, fMaxNPCDistance={:.0f}, fPushMargin={:.2f}, fSmpPushMargin={:.2f}, bLockCoveredSmpHair={}, fSmpLockBlendDistance={:.2f}, bCullCoveredSmpHair={}, fCoveredHairCullDepth={:.2f}, bCloseEarOpenings={}, bHideHairOutsideHelmet={}, fRimFeatherHeight={:.2f}, fRimSlopeFactor={:.2f}, iHoodHairMode={}, fHoodDrapeThresholdZ={:.1f}, fHoodCutBottomOffsetZ={:.1f}, fHoodCutBackOffset=({:.1f},{:.1f}), fHoodCutFarBackOffsetY={:.1f}, bFixFSMPHairPhysics={}, bDebugLogging={})",
 				kIniPath,
 				enabled,
 				enableNPCs,
@@ -317,6 +345,12 @@ namespace DynamicHelmetHair::Settings
 				maxNPCDistance,
 				pushMargin,
 				smpPushMargin,
+				lockCoveredSmpHair,
+				smpLockBlendDistance,
+				cullCoveredSmpHair,
+				coveredHairCullDepth,
+				closeEarOpenings,
+				hideHairOutsideHelmet,
 				rimFeatherHeight,
 				rimSlopeFactor,
 				hoodHairMode,
@@ -396,6 +430,38 @@ namespace DynamicHelmetHair::Settings
 				ParseClampedFloatSetting(val, "fPushMargin", lineNum, kMinPushMargin, kMaxPushMargin, pushMargin);
 			} else if (key == "fsmppushmargin") {
 				ParseClampedFloatSetting(val, "fSmpPushMargin", lineNum, kMinSmpPushMargin, kMaxSmpPushMargin, smpPushMargin);
+			} else if (key == "blockcoveredsmphair") {
+				bool parsedBool = false;
+				if (TryParseBool(val, parsedBool)) {
+					lockCoveredSmpHair = parsedBool;
+				} else {
+					logs::warn("INI line {}: invalid bLockCoveredSmpHair value '{}'; keeping {}", lineNum, val, lockCoveredSmpHair);
+				}
+			} else if (key == "fsmplockblenddistance") {
+				ParseClampedFloatSetting(val, "fSmpLockBlendDistance", lineNum, kMinSmpLockBlendDistance, kMaxSmpLockBlendDistance, smpLockBlendDistance);
+			} else if (key == "bcullcoveredsmphair") {
+				bool parsedBool = false;
+				if (TryParseBool(val, parsedBool)) {
+					cullCoveredSmpHair = parsedBool;
+				} else {
+					logs::warn("INI line {}: invalid bCullCoveredSmpHair value '{}'; keeping {}", lineNum, val, cullCoveredSmpHair);
+				}
+			} else if (key == "fcoveredhairculldepth") {
+				ParseClampedFloatSetting(val, "fCoveredHairCullDepth", lineNum, kMinCoveredHairCullDepth, kMaxCoveredHairCullDepth, coveredHairCullDepth);
+			} else if (key == "bcloseearopenings") {
+				bool parsedBool = false;
+				if (TryParseBool(val, parsedBool)) {
+					closeEarOpenings = parsedBool;
+				} else {
+					logs::warn("INI line {}: invalid bCloseEarOpenings value '{}'; keeping {}", lineNum, val, closeEarOpenings);
+				}
+			} else if (key == "bhidehairoutsidehelmet") {
+				bool parsedBool = false;
+				if (TryParseBool(val, parsedBool)) {
+					hideHairOutsideHelmet = parsedBool;
+				} else {
+					logs::warn("INI line {}: invalid bHideHairOutsideHelmet value '{}'; keeping {}", lineNum, val, hideHairOutsideHelmet);
+				}
 			} else if (key == "frimfeatherheight") {
 				ParseClampedFloatSetting(val, "fRimFeatherHeight", lineNum, kMinRimFeatherHeight, kMaxRimFeatherHeight, rimFeatherHeight);
 			} else if (key == "frimslopefactor") {
@@ -448,6 +514,12 @@ namespace DynamicHelmetHair::Settings
 		g_maxNPCDistance.store(maxNPCDistance, std::memory_order_release);
 		g_pushMargin.store(pushMargin, std::memory_order_release);
 		g_smpPushMargin.store(smpPushMargin, std::memory_order_release);
+		g_lockCoveredSmpHair.store(lockCoveredSmpHair, std::memory_order_release);
+		g_smpLockBlendDistance.store(smpLockBlendDistance, std::memory_order_release);
+		g_cullCoveredSmpHair.store(cullCoveredSmpHair, std::memory_order_release);
+		g_coveredHairCullDepth.store(coveredHairCullDepth, std::memory_order_release);
+		g_closeEarOpenings.store(closeEarOpenings, std::memory_order_release);
+		g_hideHairOutsideHelmet.store(hideHairOutsideHelmet, std::memory_order_release);
 		g_rimFeatherHeight.store(rimFeatherHeight, std::memory_order_release);
 		g_rimSlopeFactor.store(rimSlopeFactor, std::memory_order_release);
 		g_hoodHairMode.store(hoodHairMode, std::memory_order_release);
@@ -475,7 +547,7 @@ namespace DynamicHelmetHair::Settings
 		}
 
 		logs::info(
-			"Loaded settings from '{}' (bEnabled={}, bEnableNPCs={}, bFollowersOnly={}, fMaxNPCDistance={:.0f}, fPushMargin={:.2f}, fSmpPushMargin={:.2f}, fRimFeatherHeight={:.2f}, fRimSlopeFactor={:.2f}, iHoodHairMode={}, fHoodDrapeThresholdZ={:.1f}, fHoodCutBottomOffsetZ={:.1f}, fHoodCutBackOffset=({:.1f},{:.1f}), fHoodCutFarBackOffsetY={:.1f}, sForceHideHair={} token(s), sForceShowHair={} token(s), bFixFSMPHairPhysics={}, bDebugLogging={})",
+			"Loaded settings from '{}' (bEnabled={}, bEnableNPCs={}, bFollowersOnly={}, fMaxNPCDistance={:.0f}, fPushMargin={:.2f}, fSmpPushMargin={:.2f}, bLockCoveredSmpHair={}, fSmpLockBlendDistance={:.2f}, bCullCoveredSmpHair={}, fCoveredHairCullDepth={:.2f}, bCloseEarOpenings={}, bHideHairOutsideHelmet={}, fRimFeatherHeight={:.2f}, fRimSlopeFactor={:.2f}, iHoodHairMode={}, fHoodDrapeThresholdZ={:.1f}, fHoodCutBottomOffsetZ={:.1f}, fHoodCutBackOffset=({:.1f},{:.1f}), fHoodCutFarBackOffsetY={:.1f}, sForceHideHair={} token(s), sForceShowHair={} token(s), bFixFSMPHairPhysics={}, bDebugLogging={})",
 			kIniPath,
 			enabled,
 			enableNPCs,
@@ -483,6 +555,12 @@ namespace DynamicHelmetHair::Settings
 			maxNPCDistance,
 			pushMargin,
 			smpPushMargin,
+			lockCoveredSmpHair,
+			smpLockBlendDistance,
+			cullCoveredSmpHair,
+			coveredHairCullDepth,
+			closeEarOpenings,
+			hideHairOutsideHelmet,
 			rimFeatherHeight,
 			rimSlopeFactor,
 			hoodHairMode,
@@ -865,6 +943,66 @@ namespace DynamicHelmetHair::Settings
 		g_smpPushMargin.store(std::clamp(a_value, kMinSmpPushMargin, kMaxSmpPushMargin), std::memory_order_release);
 	}
 
+	bool IsLockCoveredSmpHair() noexcept
+	{
+		return g_lockCoveredSmpHair.load(std::memory_order_acquire);
+	}
+
+	void SetLockCoveredSmpHair(bool a_enabled) noexcept
+	{
+		g_lockCoveredSmpHair.store(a_enabled, std::memory_order_release);
+	}
+
+	float GetSmpLockBlendDistance() noexcept
+	{
+		return g_smpLockBlendDistance.load(std::memory_order_acquire);
+	}
+
+	void SetSmpLockBlendDistance(float a_value) noexcept
+	{
+		g_smpLockBlendDistance.store(std::clamp(a_value, kMinSmpLockBlendDistance, kMaxSmpLockBlendDistance), std::memory_order_release);
+	}
+
+	bool IsCullCoveredSmpHair() noexcept
+	{
+		return g_cullCoveredSmpHair.load(std::memory_order_acquire);
+	}
+
+	void SetCullCoveredSmpHair(bool a_enabled) noexcept
+	{
+		g_cullCoveredSmpHair.store(a_enabled, std::memory_order_release);
+	}
+
+	float GetCoveredHairCullDepth() noexcept
+	{
+		return g_coveredHairCullDepth.load(std::memory_order_acquire);
+	}
+
+	void SetCoveredHairCullDepth(float a_value) noexcept
+	{
+		g_coveredHairCullDepth.store(std::clamp(a_value, kMinCoveredHairCullDepth, kMaxCoveredHairCullDepth), std::memory_order_release);
+	}
+
+	bool IsCloseEarOpenings() noexcept
+	{
+		return g_closeEarOpenings.load(std::memory_order_acquire);
+	}
+
+	void SetCloseEarOpenings(bool a_enabled) noexcept
+	{
+		g_closeEarOpenings.store(a_enabled, std::memory_order_release);
+	}
+
+	bool IsHideHairOutsideHelmet() noexcept
+	{
+		return g_hideHairOutsideHelmet.load(std::memory_order_acquire);
+	}
+
+	void SetHideHairOutsideHelmet(bool a_enabled) noexcept
+	{
+		g_hideHairOutsideHelmet.store(a_enabled, std::memory_order_release);
+	}
+
 	float GetRimFeatherHeight() noexcept
 	{
 		return g_rimFeatherHeight.load(std::memory_order_acquire);
@@ -1000,6 +1138,12 @@ namespace DynamicHelmetHair::Settings
 		g_maxNPCDistance.store(kDefaultMaxNPCDistance, std::memory_order_release);
 		g_pushMargin.store(kDefaultPushMargin, std::memory_order_release);
 		g_smpPushMargin.store(kDefaultSmpPushMargin, std::memory_order_release);
+		g_lockCoveredSmpHair.store(kDefaultLockCoveredSmpHair, std::memory_order_release);
+		g_smpLockBlendDistance.store(kDefaultSmpLockBlendDistance, std::memory_order_release);
+		g_cullCoveredSmpHair.store(kDefaultCullCoveredSmpHair, std::memory_order_release);
+		g_coveredHairCullDepth.store(kDefaultCoveredHairCullDepth, std::memory_order_release);
+		g_closeEarOpenings.store(kDefaultCloseEarOpenings, std::memory_order_release);
+		g_hideHairOutsideHelmet.store(kDefaultHideHairOutsideHelmet, std::memory_order_release);
 		g_rimFeatherHeight.store(kDefaultRimFeatherHeight, std::memory_order_release);
 		g_rimSlopeFactor.store(kDefaultRimSlopeFactor, std::memory_order_release);
 		g_hoodHairMode.store(kDefaultHoodHairMode, std::memory_order_release);
@@ -1038,6 +1182,12 @@ namespace DynamicHelmetHair::Settings
 		out << "fMaxNPCDistance = " << std::format("{:.1f}", GetMaxNPCDistance()) << "\n";
 		out << "fPushMargin = " << std::format("{:.2f}", GetPushMargin()) << "\n";
 		out << "fSmpPushMargin = " << std::format("{:.2f}", GetSmpPushMargin()) << "\n";
+		out << "bLockCoveredSmpHair = " << (IsLockCoveredSmpHair() ? "true" : "false") << "\n";
+		out << "fSmpLockBlendDistance = " << std::format("{:.2f}", GetSmpLockBlendDistance()) << "\n";
+		out << "bCullCoveredSmpHair = " << (IsCullCoveredSmpHair() ? "true" : "false") << "\n";
+		out << "fCoveredHairCullDepth = " << std::format("{:.2f}", GetCoveredHairCullDepth()) << "\n";
+		out << "bCloseEarOpenings = " << (IsCloseEarOpenings() ? "true" : "false") << "\n";
+		out << "bHideHairOutsideHelmet = " << (IsHideHairOutsideHelmet() ? "true" : "false") << "\n";
 		out << "fRimFeatherHeight = " << std::format("{:.2f}", GetRimFeatherHeight()) << "\n";
 		out << "fRimSlopeFactor = " << std::format("{:.2f}", GetRimSlopeFactor()) << "\n";
 		out << "iHoodHairMode = " << GetHoodHairMode() << "\n";
