@@ -41,6 +41,10 @@ namespace DynamicHelmetHair::Settings
 	void                       SetCullCoveredSmpHair(bool a_enabled) noexcept;
 	[[nodiscard]] float        GetCoveredHairCullDepth() noexcept;
 	void                       SetCoveredHairCullDepth(float a_value) noexcept;
+	[[nodiscard]] bool         IsCloseEarOpenings() noexcept;
+	void                       SetCloseEarOpenings(bool a_enabled) noexcept;
+	[[nodiscard]] bool         IsHideHairOutsideHelmet() noexcept;
+	void                       SetHideHairOutsideHelmet(bool a_enabled) noexcept;
 	[[nodiscard]] float        GetRimFeatherHeight() noexcept;
 	void                       SetRimFeatherHeight(float a_value) noexcept;
 	[[nodiscard]] float        GetRimSlopeFactor() noexcept;

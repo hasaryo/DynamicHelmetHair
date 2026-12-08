@@ -121,12 +121,19 @@ namespace DynamicHelmetHair::SMFMenu
 			}
 			HelpText("Distance below the helmet rim over which locked SMP hair regains full physics (default: 3.00).");
 
+			bool hideOutside = Settings::IsHideHairOutsideHelmet();
+			if (ImGuiMCP::Checkbox("Hide Hair Poking Out of Helmet", &hideOutside)) {
+				Settings::SetHideHairOutsideHelmet(hideOutside);
+				fittingChanged = true;
+			}
+			HelpText("Hair under the helmet stays visible through its gaps; only hair that would still reach outside the helmet after tucking is hidden (default: on).");
+
 			bool cullCovered = Settings::IsCullCoveredSmpHair();
-			if (ImGuiMCP::Checkbox("Hide SMP Hair Under Helmet", &cullCovered)) {
+			if (ImGuiMCP::Checkbox("Hide All SMP Hair Under Helmet", &cullCovered)) {
 				Settings::SetCullCoveredSmpHair(cullCovered);
 				fittingChanged = true;
 			}
-			HelpText("Hides HDT-SMP hair under an open helmet, so hair too thick to tuck in can't show through it (default: on).");
+			HelpText("Hides all HDT-SMP hair under an open helmet; the scalp then shows through gaps in the helmet. Mainly for use with the SMP lock off (default: off).");
 
 			float cullDepth = Settings::GetCoveredHairCullDepth();
 			if (ImGuiMCP::SliderFloat("Covered Hair Cull Depth", &cullDepth, 0.0f, 10.0f, "%.2f")) {
@@ -134,6 +141,13 @@ namespace DynamicHelmetHair::SMFMenu
 				fittingChanged = true;
 			}
 			HelpText("Covered SMP hair within this distance of visible hair stays drawn so strands leave the rim without a gap (default: 1.00).");
+
+			bool closeEars = Settings::IsCloseEarOpenings();
+			if (ImGuiMCP::Checkbox("Close Helmet Ear Openings", &closeEars)) {
+				Settings::SetCloseEarOpenings(closeEars);
+				fittingChanged = true;
+			}
+			HelpText("Tucks hair into the ear slots at the sides of a helmet instead of letting it stick out through them (default: on).");
 
 			float rimFeather = Settings::GetRimFeatherHeight();
 			if (ImGuiMCP::SliderFloat("Rim Feather Height", &rimFeather, 0.0f, 10.0f, "%.2f")) {
