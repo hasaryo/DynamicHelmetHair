@@ -56,6 +56,11 @@ namespace DynamicHelmetHair::Settings
 	[[nodiscard]] float        GetHoodCutBackOffsetY() noexcept;
 	[[nodiscard]] float        GetHoodCutBackOffsetZ() noexcept;
 	[[nodiscard]] float        GetHoodCutFarBackOffsetY() noexcept;
+	// 0 = vanilla, 1 = circlet covers hair (hair tucked under it), 2 = circlet under hair (hair laid over it)
+	[[nodiscard]] std::int32_t GetCircletMode() noexcept;
+	void                       SetCircletMode(std::int32_t a_mode) noexcept;
+	[[nodiscard]] float        GetCircletFeatherHeight() noexcept;
+	void                       SetCircletFeatherHeight(float a_value) noexcept;
 	[[nodiscard]] std::string  GetForceHideHairString();
 	void                       SetForceHideHairString(std::string_view a_csv);
 	[[nodiscard]] std::string  GetForceShowHairString();

@@ -37,9 +37,12 @@ namespace DynamicHelmetHair::HairSolver
 	[[nodiscard]] bool HasHeadBone(RE::BSGeometry* a_geom);
 	void               LogStaticHairLayout(RE::BSGeometry* a_geom);
 
+	// a_headgear: the open helmet or hood, or null when only a circlet is fitted. a_circlet: a worn circlet
+	// (slot 42 only) to fit as iCircletMode says, or null.
 	[[nodiscard]] SolveOutcome ApplyAntiClipping(
 		RE::Actor*                                 a_actor,
 		RE::TESObjectARMO*                         a_headgear,
+		RE::TESObjectARMO*                         a_circlet,
 		RE::BSFaceGenNiNode*                       a_faceNode,
 		const std::vector<RE::BSDynamicTriShape*>& a_dynamicHairShapes,
 		const std::vector<RE::BSGeometry*>&        a_staticHairGeoms,

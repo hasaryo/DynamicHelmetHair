@@ -115,8 +115,9 @@ namespace DynamicHelmetHair
 			std::uint32_t                         hairWaitPolls{ 0 };
 			std::chrono::steady_clock::time_point hairWaitLastPollTime{};
 
-			RE::FormID                            activeHeadgearFormID{ 0 };
-			std::uint64_t                         activeHeadgear3DFingerprint{ 0 };
+			RE::FormID                            activeHeadgearFormID{ 0 };  // the helmet/hood, or the circlet worn alone
+			RE::FormID                            activeCircletFormID{ 0 };   // circlet fitted along with it (iCircletMode)
+			std::uint64_t                         activeHeadgear3DFingerprint{ 0 };  // ComputeFitFingerprint of both
 			bool                                  headgearHiddenByExternalMod{ false };
 		};
 
@@ -310,6 +311,26 @@ namespace DynamicHelmetHair
 			return result;
 		}
 
+		// Fingerprint of the 3D a hair fit was built from: the helmet or hood and, when fitted too, the circlet.
+		std::uint64_t ComputeFitFingerprint(RE::Actor* a_actor, RE::TESObjectARMO* a_headgear, RE::TESObjectARMO* a_circlet)
+		{
+			if (!a_headgear) {
+				a_headgear = a_circlet;
+				a_circlet = nullptr;
+			}
+			std::uint64_t hash = ComputeHeadgear3DFingerprint(a_actor, a_headgear).hash;
+			if (a_circlet && a_circlet != a_headgear) {
+				hash ^= ComputeHeadgear3DFingerprint(a_actor, a_circlet).hash * 0x9E3779B97F4A7C15ULL;
+			}
+			return hash;
+		}
+
+		std::uint64_t ComputeTrackedFitFingerprint(RE::Actor* a_actor, RE::TESObjectARMO* a_gear, RE::FormID a_circletID)
+		{
+			auto* circlet = a_circletID != 0 ? RE::TESForm::LookupByID<RE::TESObjectARMO>(a_circletID) : nullptr;
+			return ComputeFitFingerprint(a_actor, a_gear, circlet);
+		}
+
 		struct ArmorHeadClassification
 		{
 			SlotMask                        armoMask;
@@ -325,6 +346,7 @@ namespace DynamicHelmetHair
 			bool                            isPreHood{ false };
 			bool                            isExcludedHeadgear{ false };
 			bool                            isActiveHeadgear{ false };
+			bool                            isCirclet{ false };  // slot 42 only: vanilla leaves hair drawn under it
 		};
 
 		bool HeadgearAppearanceReplaced(RE::Actor* actor, RE::TESObjectARMO* armor)
@@ -342,12 +364,19 @@ namespace DynamicHelmetHair
 		{
 			bool                            hasHiddenHairHeadgear{ false };
 			RE::TESObjectARMO*              activeHeadgear{ nullptr };
+			RE::TESObjectARMO*              circlet{ nullptr };  // set only when iCircletMode is not 0
 			bool                            isPreHood{ false };
 			bool                            isForceOpen{ false };
 			bool                            hasBodySlot{ false };
 			std::vector<RE::TESObjectARMO*> wornHeadArmors;
 			std::vector<RE::TESObjectARMO*> wornWigArmors;
 		};
+
+		// The armor the hair fit is tracked under: the helmet or hood, else a circlet worn on its own.
+		RE::TESObjectARMO* FitGearOf(const CurrentHeadgearState& a_state) noexcept
+		{
+			return a_state.activeHeadgear ? a_state.activeHeadgear : a_state.circlet;
+		}
 
 		const char* SafeStr(const char* a_str)
 		{
@@ -660,6 +689,8 @@ namespace DynamicHelmetHair
 			info.isPreHood = isPreHood;
 			info.isExcludedHeadgear = isHiddenBySlotOrForce || (isPreHood && hoodMode == 0);
 			info.isActiveHeadgear = !info.isExcludedHeadgear && hasHairOrLongHair;
+			info.isCirclet = !isForceHide && !hasHairOrLongHair && !info.hasHeadSlot && !info.hasBodySlot &&
+			                 info.combinedMask.any(Slot::kCirclet);
 			return info;
 		}
 
@@ -672,6 +703,7 @@ namespace DynamicHelmetHair
 
 			auto*                                        race = a_actor->GetRace();
 			std::unordered_set<const RE::TESObjectARMO*> seen;
+			const bool                                   fitCirclets = Settings::GetCircletMode() != 0;
 
 			constexpr std::array<Slot, 4> kHeadSlots{
 				Slot::kHead,
@@ -700,6 +732,9 @@ namespace DynamicHelmetHair
 					state.isPreHood = cls.isPreHood;
 					state.isForceOpen = cls.isForceShow;
 					state.hasBodySlot = cls.hasBodySlot;
+				} else if (cls.isCirclet && fitCirclets && !state.circlet && !HeadgearAppearanceReplaced(a_actor, worn)) {
+					// A transmogged circlet shows another model under its identity: leave it vanilla.
+					state.circlet = worn;
 				}
 			}
 
@@ -1590,7 +1625,8 @@ namespace DynamicHelmetHair
 					}
 				}
 
-				if (actor->GetWornArmor(Slot::kHair) || actor->GetWornArmor(Slot::kLongHair)) {
+				if (actor->GetWornArmor(Slot::kHair) || actor->GetWornArmor(Slot::kLongHair) ||
+				    (Settings::GetCircletMode() != 0 && actor->GetWornArmor(Slot::kCirclet))) {
 					EnqueueNPCUpdate(actorID);
 				}
 			}
@@ -2024,8 +2060,8 @@ namespace DynamicHelmetHair
 
 			if (playerRetryDue) {
 				const auto state = FindCurrentHeadgearState(a_player);
-				if (state.hasHiddenHairHeadgear || !state.activeHeadgear ||
-				    state.activeHeadgear->GetFormID() != retryGearID) {
+				if (state.hasHiddenHairHeadgear || !FitGearOf(state) ||
+				    FitGearOf(state)->GetFormID() != retryGearID) {
 					std::scoped_lock lock(g_trackerMutex);
 					if (auto it = g_actorTrackers.find(playerID); it != g_actorTrackers.end()) {
 						CancelHelmetRetry(it->second);
@@ -2051,8 +2087,8 @@ namespace DynamicHelmetHair
 
 			if (hairWaitDue) {
 				const auto state = FindCurrentHeadgearState(a_player);
-				if (state.hasHiddenHairHeadgear || !state.activeHeadgear ||
-				    state.activeHeadgear->GetFormID() != hairWaitGearID) {
+				if (state.hasHiddenHairHeadgear || !FitGearOf(state) ||
+				    FitGearOf(state)->GetFormID() != hairWaitGearID) {
 					std::scoped_lock lock(g_trackerMutex);
 					if (auto it = g_actorTrackers.find(playerID); it != g_actorTrackers.end()) {
 						CancelHairAttachWait(it->second);
@@ -2064,12 +2100,14 @@ namespace DynamicHelmetHair
 
 			{
 				RE::FormID    activeGearID = 0;
+				RE::FormID    activeCircletID = 0;
 				std::uint64_t savedFp = 0;
 				bool          retryActive = false;
 				{
 					std::scoped_lock lock(g_trackerMutex);
 					if (auto it = g_actorTrackers.find(playerID); it != g_actorTrackers.end()) {
 						activeGearID = it->second.activeHeadgearFormID;
+						activeCircletID = it->second.activeCircletFormID;
 						savedFp = it->second.activeHeadgear3DFingerprint;
 						retryActive = it->second.retryActive;
 					}
@@ -2077,14 +2115,14 @@ namespace DynamicHelmetHair
 
 				if (activeGearID != 0 && !retryActive) {
 					if (auto* gear = RE::TESForm::LookupByID<RE::TESObjectARMO>(activeGearID)) {
-						const auto cur3D = ComputeHeadgear3DFingerprint(a_player, gear);
-						if (cur3D.hash != savedFp) {
+						const auto curFp = ComputeTrackedFitFingerprint(a_player, gear, activeCircletID);
+						if (curFp != savedFp) {
 							if (Settings::IsDebugLogging()) {
 								logs::info(
 									"[Biped3DMonitor] Actor 0x{:08X} headgear 3D changed (0x{:016X} -> 0x{:016X}) — refreshing",
 									playerID,
 									savedFp,
-									cur3D.hash);
+									curFp);
 							}
 							UpdateActorHeadgear(a_player, "Biped3DChanged", false);
 						}
@@ -2158,6 +2196,7 @@ namespace DynamicHelmetHair
 				bool          retryDue = false;
 				bool          retryActive = false;
 				RE::FormID    activeGearID = 0;
+				RE::FormID    activeCircletID = 0;
 				std::uint64_t savedFp = 0;
 				{
 					std::scoped_lock lock(g_trackerMutex);
@@ -2183,6 +2222,7 @@ namespace DynamicHelmetHair
 						}
 						retryActive = track.retryActive;
 						activeGearID = track.activeHeadgearFormID;
+						activeCircletID = track.activeCircletFormID;
 						savedFp = track.activeHeadgear3DFingerprint;
 					}
 				}
@@ -2195,14 +2235,14 @@ namespace DynamicHelmetHair
 					UpdateActorHeadgear(actor, "NPC:RetryHelmet3D", true);
 				} else if (!retryActive && activeGearID != 0) {
 					if (auto* gear = RE::TESForm::LookupByID<RE::TESObjectARMO>(activeGearID)) {
-						const auto cur3D = ComputeHeadgear3DFingerprint(actor, gear);
-						if (cur3D.hash != savedFp) {
+						const auto curFp = ComputeTrackedFitFingerprint(actor, gear, activeCircletID);
+						if (curFp != savedFp) {
 							if (Settings::IsDebugLogging()) {
 								logs::info(
 									"[Biped3DMonitor] Actor 0x{:08X} headgear 3D changed (0x{:016X} -> 0x{:016X}) — refreshing",
 									npcID,
 									savedFp,
-									cur3D.hash);
+									curFp);
 							}
 							UpdateActorHeadgear(actor, "NPC:Biped3DChanged", false);
 						}
@@ -2310,7 +2350,7 @@ namespace DynamicHelmetHair
 
 		if (Settings::IsDebugLogging()) {
 			logs::info(
-				"[TESEquipEvent] {} '{}' (0x{:08X}, edid='{}') | active={} preHood={} excluded={} wig={} | ARMO={} | ARMA={}",
+				"[TESEquipEvent] {} '{}' (0x{:08X}, edid='{}') | active={} preHood={} excluded={} wig={} circlet={} | ARMO={} | ARMA={}",
 				a_event->equipped ? "EQUIPPED" : "UNEQUIPPED",
 				SafeStr(armor->GetName()),
 				armor->GetFormID(),
@@ -2319,6 +2359,7 @@ namespace DynamicHelmetHair
 				cls.isPreHood,
 				cls.isExcludedHeadgear,
 				cls.isWig,
+				cls.isCirclet,
 				FormatHeadSlots(cls.armoMask),
 				FormatHeadSlots(cls.armaUnionMask));
 		}
@@ -2558,6 +2599,7 @@ namespace DynamicHelmetHair
 				// Retain the fingerprint monitor so normal fitting resumes when the
 				// real headgear's own addon/model returns, without an equip event.
 				track.activeHeadgearFormID = state.activeHeadgear->GetFormID();
+				track.activeCircletFormID = 0;
 				track.activeHeadgear3DFingerprint = fp.hash;
 				track.headgearHiddenByExternalMod = true;
 			}
@@ -2565,17 +2607,22 @@ namespace DynamicHelmetHair
 			return;
 		}
 
-		const bool shouldShowAndFitHair = (!state.hasHiddenHairHeadgear && state.activeHeadgear != nullptr);
+		// A circlet worn alone (iCircletMode 1/2) is fitted too; vanilla leaves the hair drawn under it.
+		auto* const fitGear = FitGearOf(state);
+		const bool  shouldShowAndFitHair = (!state.hasHiddenHairHeadgear && fitGear != nullptr);
 
 		if (Settings::IsDebugLogging() && !a_fromRetry) {
 			logs::info(
-				"[UpdateActorHeadgear:{}] actor=0x{:08X} player={} hasHiddenHairHeadgear={} headgear='{}' (0x{:08X}) preHood={} forceOpen={} bodySlot={} hairGeoms={} (dyn={} static={} skippedProxies={}) active={}",
+				"[UpdateActorHeadgear:{}] actor=0x{:08X} player={} hasHiddenHairHeadgear={} headgear='{}' (0x{:08X}) circlet='{}' (0x{:08X}, iCircletMode={}) preHood={} forceOpen={} bodySlot={} hairGeoms={} (dyn={} static={} skippedProxies={}) active={}",
 				a_reason,
 				actorID,
 				isPlayer,
 				state.hasHiddenHairHeadgear,
 				state.activeHeadgear ? SafeStr(state.activeHeadgear->GetName()) : "<none>",
 				state.activeHeadgear ? state.activeHeadgear->GetFormID() : 0,
+				state.circlet ? SafeStr(state.circlet->GetName()) : "<none>",
+				state.circlet ? state.circlet->GetFormID() : 0,
+				Settings::GetCircletMode(),
 				state.isPreHood,
 				state.isForceOpen,
 				state.hasBodySlot,
@@ -2604,6 +2651,7 @@ namespace DynamicHelmetHair
 					CancelHairAttachWait(track);
 					ClearTrackedHairGeoms(track);
 					track.activeHeadgearFormID = 0;
+					track.activeCircletFormID = 0;
 					track.activeHeadgear3DFingerprint = 0;
 					track.headgearHiddenByExternalMod = false;
 
@@ -2644,7 +2692,7 @@ namespace DynamicHelmetHair
 		}
 
 		const bool preHoodCullMode = state.isPreHood && !state.isForceOpen && (Settings::GetHoodHairMode() == 1);
-		const auto gear3D = ComputeHeadgear3DFingerprint(a_actor, state.activeHeadgear);
+		const auto fitFp = ComputeFitFingerprint(a_actor, state.activeHeadgear, state.circlet);
 
 		std::uint32_t dismemberCount = 0;
 		std::uint32_t unculledCount = 0;
@@ -2654,8 +2702,9 @@ namespace DynamicHelmetHair
 			std::scoped_lock lock(g_trackerMutex);
 			auto&            track = g_actorTrackers[actorID];
 			previousHeadgearID = track.activeHeadgearFormID;
-			track.activeHeadgearFormID = state.activeHeadgear->GetFormID();
-			track.activeHeadgear3DFingerprint = gear3D.hash;
+			track.activeHeadgearFormID = fitGear->GetFormID();
+			track.activeCircletFormID = (state.circlet && state.circlet != fitGear) ? state.circlet->GetFormID() : 0;
+			track.activeHeadgear3DFingerprint = fitFp;
 			if (!preHoodCullMode) {
 				RestoreHoodCulledAccessories(track);
 			}
@@ -2671,6 +2720,9 @@ namespace DynamicHelmetHair
 					}
 					RecordHoodCulledAccessory(track, geom);
 					continue;
+				}
+				if (!state.activeHeadgear) {
+					continue;  // a circlet alone does not hide hair: nothing to unhide or keep visible
 				}
 
 				track.trackedHairGeoms.emplace_back(geom);
@@ -2716,7 +2768,7 @@ namespace DynamicHelmetHair
 					CancelHelmetRetry(it->second);
 					// No hair under the face node at all: the engine is still reattaching the headpart.
 					if (isPlayer && discovery.allGeoms.empty()) {
-						armedHairWait = ArmHairAttachWait(it->second, state.activeHeadgear->GetFormID());
+						armedHairWait = ArmHairAttachWait(it->second, fitGear->GetFormID());
 					} else {
 						CancelHairAttachWait(it->second);
 					}
@@ -2725,7 +2777,7 @@ namespace DynamicHelmetHair
 			if (armedHairWait && Settings::IsDebugLogging()) {
 				logs::info(
 					"  [HairAttachWait] Hair not attached yet under '{}' — polling every {:.0f} ms for up to {:.0f} ms",
-					SafeStr(state.activeHeadgear->GetName()),
+					SafeStr(fitGear->GetName()),
 					kHairAttachPollIntervalMs,
 					kMaxHairAttachPolls * kHairAttachPollIntervalMs);
 			}
@@ -2734,7 +2786,7 @@ namespace DynamicHelmetHair
 					InspectSmpHairAndStartProbe(
 						player,
 						discovery.allGeoms,
-						std::format("EQUIPPED '{}'", SafeStr(state.activeHeadgear->GetName())));
+						std::format("EQUIPPED '{}'", SafeStr(fitGear->GetName())));
 				}
 			}
 			return;
@@ -2750,7 +2802,7 @@ namespace DynamicHelmetHair
 		if (hairWaitPolls > 0 && Settings::IsDebugLogging()) {
 			logs::info(
 				"  [HairAttachWait] Hair attached under '{}' after {} poll(s) — fitting now",
-				SafeStr(state.activeHeadgear->GetName()),
+				SafeStr(fitGear->GetName()),
 				hairWaitPolls);
 		}
 
@@ -2762,6 +2814,7 @@ namespace DynamicHelmetHair
 		const auto outcome = HairSolver::ApplyAntiClipping(
 			a_actor,
 			state.activeHeadgear,
+			state.circlet,
 			faceNode,
 			discovery.dynamicShapes,
 			discovery.staticGeoms,
@@ -2779,6 +2832,7 @@ namespace DynamicHelmetHair
 					CancelHelmetRetry(track);
 					ClearTrackedHairGeoms(track);
 					track.activeHeadgearFormID = 0;
+					track.activeCircletFormID = 0;
 					track.activeHeadgear3DFingerprint = 0;
 					track.headgearHiddenByExternalMod = false;
 					reHidPartitions = RehidePreviouslyUnhiddenHair(track, discovery.allGeoms);
@@ -2799,7 +2853,7 @@ namespace DynamicHelmetHair
 				logs::info(
 					"  [UpdateActorHeadgear] Actor 0x{:08X} '{}' degraded to hidden (iHoodHairMode=0)",
 					actorID,
-					SafeStr(state.activeHeadgear->GetName()));
+					SafeStr(fitGear->GetName()));
 			}
 			return;
 		}
@@ -2848,8 +2902,8 @@ namespace DynamicHelmetHair
 				logs::info(
 					"  [HelmetRetry] Actor 0x{:08X} '{}' (0x{:08X}) 3D attached on attempt #{}; anti-clipping applied",
 					actorID,
-					SafeStr(state.activeHeadgear->GetName()),
-					state.activeHeadgear->GetFormID(),
+					SafeStr(fitGear->GetName()),
+					fitGear->GetFormID(),
 					retryAttemptCount);
 			}
 
@@ -2858,7 +2912,7 @@ namespace DynamicHelmetHair
 					InspectSmpHairAndStartProbe(
 						player,
 						discovery.allGeoms,
-						std::format("EQUIPPED '{}'", SafeStr(state.activeHeadgear->GetName())));
+						std::format("EQUIPPED '{}'", SafeStr(fitGear->GetName())));
 				}
 			}
 			return;
@@ -2883,7 +2937,7 @@ namespace DynamicHelmetHair
 				logs::info(
 					"[Biped3DMonitor] Actor 0x{:08X} '{}' 3D hidden/empty — restored hair",
 					actorID,
-					SafeStr(state.activeHeadgear->GetName()));
+					SafeStr(fitGear->GetName()));
 			}
 			return;
 		}
@@ -2893,7 +2947,7 @@ namespace DynamicHelmetHair
 			std::scoped_lock lock(g_trackerMutex);
 			auto&            track = g_actorTrackers[actorID];
 			if (!fromHelmetRetry) {
-				track.retryHeadgearFormID = state.activeHeadgear->GetFormID();
+				track.retryHeadgearFormID = fitGear->GetFormID();
 				track.retryAttempts = 0;
 				track.lastRetryTime = std::chrono::steady_clock::now();
 				track.retryActive = true;
@@ -2906,27 +2960,27 @@ namespace DynamicHelmetHair
 			// built for different headgear (e.g. a hood's trim when switching to a helmet) would stay on the hair
 			// for the whole retry window. Helmet Toggle 2 hides a newly equipped helmet straight away, so this
 			// window can last until the retries give up. Drop that stale fit now.
-			if (previousHeadgearID != 0 && previousHeadgearID != state.activeHeadgear->GetFormID()) {
+			if (previousHeadgearID != 0 && previousHeadgearID != fitGear->GetFormID()) {
 				HairSolver::RestoreActorHair(actorID);
 				if (Settings::IsDebugLogging()) {
 					logs::info(
 						"  [HelmetRetry] Actor 0x{:08X} dropped hair fit from previous headgear 0x{:08X} while waiting for '{}' 3D",
 						actorID,
 						previousHeadgearID,
-						SafeStr(state.activeHeadgear->GetName()));
+						SafeStr(fitGear->GetName()));
 				}
 			}
 			if (Settings::IsDebugLogging()) {
 				logs::info(
 					"  [HelmetRetry] Actor 0x{:08X} '{}' (0x{:08X}) 3D not attached yet — scheduling up to {} retries (~500 ms)",
 					actorID,
-					SafeStr(state.activeHeadgear->GetName()),
-					state.activeHeadgear->GetFormID(),
+					SafeStr(fitGear->GetName()),
+					fitGear->GetFormID(),
 					kMaxHelmetRetries);
 			}
 		} else if (currentAttempts >= kMaxHelmetRetries) {
-			const auto formID = state.activeHeadgear->GetFormID();
-			const auto gearName = SafeStr(state.activeHeadgear->GetName());
+			const auto formID = fitGear->GetFormID();
+			const auto gearName = SafeStr(fitGear->GetName());
 			{
 				std::scoped_lock lock(g_trackerMutex);
 				if (auto it = g_actorTrackers.find(actorID); it != g_actorTrackers.end()) {

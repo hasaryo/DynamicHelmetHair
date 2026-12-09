@@ -186,6 +186,30 @@ namespace DynamicHelmetHair::SMFMenu
 
 			ImGuiMCP::Spacing();
 
+			// --- Circlets ---
+			ImGuiMCP::SeparatorText("Circlets (Experimental)");
+
+			const char* circletItems[] = {
+				"0 - Vanilla (no fitting)",
+				"1 - Circlet Over Hair (tuck hair under it)",
+				"2 - Circlet Under Hair (lay hair over it)"
+			};
+			int circletMode = Settings::GetCircletMode();
+			if (ImGuiMCP::Combo("Circlet Mode", &circletMode, circletItems, 3)) {
+				Settings::SetCircletMode(circletMode);
+				HeadgearInspector::RefreshAllActiveActors();
+			}
+			HelpText("How hair meets a circlet (slot 42 only), worn alone or with an open helmet or hood (default: 0).");
+
+			float circletFeather = Settings::GetCircletFeatherHeight();
+			if (ImGuiMCP::SliderFloat("Circlet Feather Height", &circletFeather, 0.0f, 10.0f, "%.2f")) {
+				Settings::SetCircletFeatherHeight(circletFeather);
+				HeadgearInspector::RefreshAllActiveActors();
+			}
+			HelpText("Distance above and below the circlet over which hair eases back to its own shape (default: 3.00).");
+
+			ImGuiMCP::Spacing();
+
 			// --- Headgear Overrides ---
 			ImGuiMCP::SeparatorText("Headgear Overrides");
 

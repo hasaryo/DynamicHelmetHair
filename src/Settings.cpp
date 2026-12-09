@@ -65,6 +65,12 @@ namespace DynamicHelmetHair::Settings
 		constexpr float        kDefaultHoodCutFarBackOffsetY = -6.0f;
 		constexpr float        kMinHoodCutFarBackOffsetY = -20.0f;
 		constexpr float        kMaxHoodCutFarBackOffsetY = 0.0f;
+		constexpr std::int32_t kDefaultCircletMode = 0;
+		constexpr std::int32_t kMinCircletMode = 0;
+		constexpr std::int32_t kMaxCircletMode = 2;
+		constexpr float        kDefaultCircletFeatherHeight = 3.0f;
+		constexpr float        kMinCircletFeatherHeight = 0.0f;
+		constexpr float        kMaxCircletFeatherHeight = 10.0f;
 		constexpr bool         kDefaultDebugLogging = false;
 		constexpr bool         kDefaultFixFSMPHairPhysics = true;
 		constexpr bool         kDefaultEnableSMFMenu = true;
@@ -94,6 +100,8 @@ namespace DynamicHelmetHair::Settings
 		std::atomic<float>        g_hoodCutBackOffsetY{ kDefaultHoodCutBackOffsetY };
 		std::atomic<float>        g_hoodCutBackOffsetZ{ kDefaultHoodCutBackOffsetZ };
 		std::atomic<float>        g_hoodCutFarBackOffsetY{ kDefaultHoodCutFarBackOffsetY };
+		std::atomic<std::int32_t> g_circletMode{ kDefaultCircletMode };
+		std::atomic<float>        g_circletFeatherHeight{ kDefaultCircletFeatherHeight };
 		std::atomic<bool>         g_debugLogging{ kDefaultDebugLogging };
 		std::atomic<bool>         g_fixFSMPHairPhysics{ kDefaultFixFSMPHairPhysics };
 		std::atomic<bool>         g_enableSMFMenu{ kDefaultEnableSMFMenu };
@@ -298,6 +306,8 @@ namespace DynamicHelmetHair::Settings
 		float                    hoodCutBackOffsetY = kDefaultHoodCutBackOffsetY;
 		float                    hoodCutBackOffsetZ = kDefaultHoodCutBackOffsetZ;
 		float                    hoodCutFarBackOffsetY = kDefaultHoodCutFarBackOffsetY;
+		std::int32_t             circletMode = kDefaultCircletMode;
+		float                    circletFeatherHeight = kDefaultCircletFeatherHeight;
 		std::vector<std::string> forceHideTokens;
 		std::vector<std::string> forceShowTokens;
 		std::vector<std::string> wigKeywordTokens;
@@ -327,6 +337,8 @@ namespace DynamicHelmetHair::Settings
 			g_hoodCutBackOffsetY.store(hoodCutBackOffsetY, std::memory_order_release);
 			g_hoodCutBackOffsetZ.store(hoodCutBackOffsetZ, std::memory_order_release);
 			g_hoodCutFarBackOffsetY.store(hoodCutFarBackOffsetY, std::memory_order_release);
+			g_circletMode.store(circletMode, std::memory_order_release);
+			g_circletFeatherHeight.store(circletFeatherHeight, std::memory_order_release);
 			g_debugLogging.store(debugLogging, std::memory_order_release);
 			g_fixFSMPHairPhysics.store(fixFSMPHairPhysics, std::memory_order_release);
 			g_enableSMFMenu.store(enableSMFMenu, std::memory_order_release);
@@ -337,7 +349,7 @@ namespace DynamicHelmetHair::Settings
 				g_wigKeywordTokens.clear();
 			}
 			logs::info(
-				"INI not found at '{}'; using defaults (bEnabled={}, bEnableNPCs={}, bFollowersOnly={}, fMaxNPCDistance={:.0f}, fPushMargin={:.2f}, fSmpPushMargin={:.2f}, bLockCoveredSmpHair={}, fSmpLockBlendDistance={:.2f}, bCullCoveredSmpHair={}, fCoveredHairCullDepth={:.2f}, bCloseEarOpenings={}, bHideHairOutsideHelmet={}, fRimFeatherHeight={:.2f}, fRimSlopeFactor={:.2f}, iHoodHairMode={}, fHoodDrapeThresholdZ={:.1f}, fHoodCutBottomOffsetZ={:.1f}, fHoodCutBackOffset=({:.1f},{:.1f}), fHoodCutFarBackOffsetY={:.1f}, bFixFSMPHairPhysics={}, bDebugLogging={})",
+				"INI not found at '{}'; using defaults (bEnabled={}, bEnableNPCs={}, bFollowersOnly={}, fMaxNPCDistance={:.0f}, fPushMargin={:.2f}, fSmpPushMargin={:.2f}, bLockCoveredSmpHair={}, fSmpLockBlendDistance={:.2f}, bCullCoveredSmpHair={}, fCoveredHairCullDepth={:.2f}, bCloseEarOpenings={}, bHideHairOutsideHelmet={}, fRimFeatherHeight={:.2f}, fRimSlopeFactor={:.2f}, iHoodHairMode={}, fHoodDrapeThresholdZ={:.1f}, fHoodCutBottomOffsetZ={:.1f}, fHoodCutBackOffset=({:.1f},{:.1f}), fHoodCutFarBackOffsetY={:.1f}, iCircletMode={}, fCircletFeatherHeight={:.2f}, bFixFSMPHairPhysics={}, bDebugLogging={})",
 				kIniPath,
 				enabled,
 				enableNPCs,
@@ -359,6 +371,8 @@ namespace DynamicHelmetHair::Settings
 				hoodCutBackOffsetY,
 				hoodCutBackOffsetZ,
 				hoodCutFarBackOffsetY,
+				circletMode,
+				circletFeatherHeight,
 				fixFSMPHairPhysics,
 				debugLogging);
 			ReloadFromMCM();
@@ -478,6 +492,10 @@ namespace DynamicHelmetHair::Settings
 				ParseClampedFloatSetting(val, "fHoodCutBackOffsetZ", lineNum, kMinHoodCutBackOffset, kMaxHoodCutBackOffset, hoodCutBackOffsetZ);
 			} else if (key == "fhoodcutfarbackoffsety") {
 				ParseClampedFloatSetting(val, "fHoodCutFarBackOffsetY", lineNum, kMinHoodCutFarBackOffsetY, kMaxHoodCutFarBackOffsetY, hoodCutFarBackOffsetY);
+			} else if (key == "icircletmode") {
+				ParseClampedIntSetting(val, "iCircletMode", lineNum, kMinCircletMode, kMaxCircletMode, circletMode);
+			} else if (key == "fcircletfeatherheight") {
+				ParseClampedFloatSetting(val, "fCircletFeatherHeight", lineNum, kMinCircletFeatherHeight, kMaxCircletFeatherHeight, circletFeatherHeight);
 			} else if (key == "sforcehidehair") {
 				forceHideTokens = ParseCommaList(val);
 			} else if (key == "sforceshowhair") {
@@ -528,6 +546,8 @@ namespace DynamicHelmetHair::Settings
 		g_hoodCutBackOffsetY.store(hoodCutBackOffsetY, std::memory_order_release);
 		g_hoodCutBackOffsetZ.store(hoodCutBackOffsetZ, std::memory_order_release);
 		g_hoodCutFarBackOffsetY.store(hoodCutFarBackOffsetY, std::memory_order_release);
+		g_circletMode.store(circletMode, std::memory_order_release);
+		g_circletFeatherHeight.store(circletFeatherHeight, std::memory_order_release);
 		g_debugLogging.store(debugLogging, std::memory_order_release);
 		g_fixFSMPHairPhysics.store(fixFSMPHairPhysics, std::memory_order_release);
 		g_enableSMFMenu.store(enableSMFMenu, std::memory_order_release);
@@ -547,7 +567,7 @@ namespace DynamicHelmetHair::Settings
 		}
 
 		logs::info(
-			"Loaded settings from '{}' (bEnabled={}, bEnableNPCs={}, bFollowersOnly={}, fMaxNPCDistance={:.0f}, fPushMargin={:.2f}, fSmpPushMargin={:.2f}, bLockCoveredSmpHair={}, fSmpLockBlendDistance={:.2f}, bCullCoveredSmpHair={}, fCoveredHairCullDepth={:.2f}, bCloseEarOpenings={}, bHideHairOutsideHelmet={}, fRimFeatherHeight={:.2f}, fRimSlopeFactor={:.2f}, iHoodHairMode={}, fHoodDrapeThresholdZ={:.1f}, fHoodCutBottomOffsetZ={:.1f}, fHoodCutBackOffset=({:.1f},{:.1f}), fHoodCutFarBackOffsetY={:.1f}, sForceHideHair={} token(s), sForceShowHair={} token(s), bFixFSMPHairPhysics={}, bDebugLogging={})",
+			"Loaded settings from '{}' (bEnabled={}, bEnableNPCs={}, bFollowersOnly={}, fMaxNPCDistance={:.0f}, fPushMargin={:.2f}, fSmpPushMargin={:.2f}, bLockCoveredSmpHair={}, fSmpLockBlendDistance={:.2f}, bCullCoveredSmpHair={}, fCoveredHairCullDepth={:.2f}, bCloseEarOpenings={}, bHideHairOutsideHelmet={}, fRimFeatherHeight={:.2f}, fRimSlopeFactor={:.2f}, iHoodHairMode={}, fHoodDrapeThresholdZ={:.1f}, fHoodCutBottomOffsetZ={:.1f}, fHoodCutBackOffset=({:.1f},{:.1f}), fHoodCutFarBackOffsetY={:.1f}, iCircletMode={}, fCircletFeatherHeight={:.2f}, sForceHideHair={} token(s), sForceShowHair={} token(s), bFixFSMPHairPhysics={}, bDebugLogging={})",
 			kIniPath,
 			enabled,
 			enableNPCs,
@@ -569,6 +589,8 @@ namespace DynamicHelmetHair::Settings
 			hoodCutBackOffsetY,
 			hoodCutBackOffsetZ,
 			hoodCutFarBackOffsetY,
+			circletMode,
+			circletFeatherHeight,
 			hideCount,
 			showCount,
 			fixFSMPHairPhysics,
@@ -1058,6 +1080,26 @@ namespace DynamicHelmetHair::Settings
 		return g_hoodCutFarBackOffsetY.load(std::memory_order_acquire);
 	}
 
+	std::int32_t GetCircletMode() noexcept
+	{
+		return g_circletMode.load(std::memory_order_acquire);
+	}
+
+	void SetCircletMode(std::int32_t a_mode) noexcept
+	{
+		g_circletMode.store(std::clamp(a_mode, kMinCircletMode, kMaxCircletMode), std::memory_order_release);
+	}
+
+	float GetCircletFeatherHeight() noexcept
+	{
+		return g_circletFeatherHeight.load(std::memory_order_acquire);
+	}
+
+	void SetCircletFeatherHeight(float a_value) noexcept
+	{
+		g_circletFeatherHeight.store(std::clamp(a_value, kMinCircletFeatherHeight, kMaxCircletFeatherHeight), std::memory_order_release);
+	}
+
 	std::string GetForceHideHairString()
 	{
 		std::scoped_lock lock(g_listMutex);
@@ -1152,6 +1194,8 @@ namespace DynamicHelmetHair::Settings
 		g_hoodCutBackOffsetY.store(kDefaultHoodCutBackOffsetY, std::memory_order_release);
 		g_hoodCutBackOffsetZ.store(kDefaultHoodCutBackOffsetZ, std::memory_order_release);
 		g_hoodCutFarBackOffsetY.store(kDefaultHoodCutFarBackOffsetY, std::memory_order_release);
+		g_circletMode.store(kDefaultCircletMode, std::memory_order_release);
+		g_circletFeatherHeight.store(kDefaultCircletFeatherHeight, std::memory_order_release);
 		g_debugLogging.store(kDefaultDebugLogging, std::memory_order_release);
 		g_fixFSMPHairPhysics.store(kDefaultFixFSMPHairPhysics, std::memory_order_release);
 		{
@@ -1196,6 +1240,8 @@ namespace DynamicHelmetHair::Settings
 		out << "fHoodCutBackOffsetY = " << std::format("{:.1f}", GetHoodCutBackOffsetY()) << "\n";
 		out << "fHoodCutBackOffsetZ = " << std::format("{:.1f}", GetHoodCutBackOffsetZ()) << "\n";
 		out << "fHoodCutFarBackOffsetY = " << std::format("{:.1f}", GetHoodCutFarBackOffsetY()) << "\n";
+		out << "iCircletMode = " << GetCircletMode() << "\n";
+		out << "fCircletFeatherHeight = " << std::format("{:.2f}", GetCircletFeatherHeight()) << "\n";
 		out << "sForceHideHair = " << hideStr << "\n";
 		out << "sForceShowHair = " << showStr << "\n";
 		out << "sWigKeywords = " << wigStr << "\n";

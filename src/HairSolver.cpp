@@ -1069,7 +1069,8 @@ namespace DynamicHelmetHair::HairSolver
 			RE::BSFaceGenNiNode* a_faceNode,
 			const AABB&          a_helmetAABB,
 			HelmetBVH&           a_outHeadBVH,
-			std::size_t&         a_outHeadTriCount)
+			std::size_t&         a_outHeadTriCount,
+			AABB*                a_outHeadAABB = nullptr)
 		{
 			a_outHeadTriCount = 0;
 			RE::BSDynamicTriShape* headShape = nullptr;
@@ -1234,6 +1235,9 @@ namespace DynamicHelmetHair::HairSolver
 					}
 
 					if (headAABB.IsValid()) {
+						if (a_outHeadAABB) {
+							*a_outHeadAABB = headAABB;
+						}
 						const RE::NiPoint3 origin(
 							0.5f * (headAABB.min.x + headAABB.max.x),
 							0.5f * (headAABB.min.y + headAABB.max.y),
@@ -1642,6 +1646,7 @@ namespace DynamicHelmetHair::HairSolver
 			bool         feathered{ false };
 			bool         skullClamped{ false };
 			bool         earOpening{ false };  // pushed under the surface closing an ear opening
+			bool         circlet{ false };     // moved by the circlet fit (ApplyCircletFit)
 		};
 
 		// a_closedOpenings: when set, hair whose push ray leaves through a closed ear opening is pushed under the
@@ -1760,6 +1765,812 @@ namespace DynamicHelmetHair::HairSolver
 			}
 
 			return res;
+		}
+
+		// A circlet is a thin band around the cranium, not a shell over it, so it is fitted from a 2D spherical
+		// (azimuth, elevation) profile centered on the cranium instead of per-vertex ray hits or horizontal rings:
+		// per azimuth bin and elevation row, the inner and outer spherical radii from the cranium center. Hair
+		// within the band's elevation is moved in to its inner radius (iCircletMode 1: the circlet covers the hair)
+		// or out past its outer radius (iCircletMode 2: the hair covers the circlet), and eases back above and below
+		// the band over fCircletFeatherHeight along the skull's curvature.
+		struct CircletProfile
+		{
+			static constexpr std::size_t kBins = AzimuthalRimProfile::kBins;
+			static constexpr float       kTwoPi = 6.28318530717958647692f;
+
+			struct Sample
+			{
+				float alpha{ 0.0f };
+				float innerT{ 0.0f };
+				float outerT{ 0.0f };
+				float edgeHeadT{ 0.0f };
+				bool  hasEdgeHeadT{ false };
+				bool  inBand{ false };
+			};
+
+			RE::NiPoint3             origin{};
+			float                    minElev{ 0.0f };
+			float                    maxElev{ 0.0f };
+			float                    elevStep{ 0.0f };
+			std::size_t              rows{ 0 };
+			std::vector<float>       cellInnerT;
+			std::vector<float>       cellOuterT;
+
+			std::array<float, kBins>       lowElev{};
+			std::array<float, kBins>       highElev{};
+			std::array<float, kBins>       lowInnerT{};
+			std::array<float, kBins>       lowOuterT{};
+			std::array<float, kBins>       lowHeadT{};
+			std::array<float, kBins>       highInnerT{};
+			std::array<float, kBins>       highOuterT{};
+			std::array<float, kBins>       highHeadT{};
+			std::array<bool, kBins>        hasLowHead{};
+			std::array<bool, kBins>        hasHighHead{};
+			std::array<float, kBins>       weight{};     // 1 where the band is, easing to 0 past the ends of an open circlet
+			std::array<bool, kBins>        hasBand{};    // the band itself crosses this bin
+			std::array<bool, kBins>        hasValues{};  // hasBand, or close enough to an end of the band to ease out
+			std::array<std::size_t, kBins> srcBin{};     // band bin supplying cell data (own index when hasBand)
+			float                          featherHeight{ 0.0f };
+			bool                           hairOverCirclet{ false };
+			bool                           valid{ false };
+			std::uint32_t                  bandBins{ 0 };
+
+			[[nodiscard]] std::size_t CellIndex(std::size_t a_bin, std::size_t a_row) const noexcept
+			{
+				return a_bin * rows + a_row;
+			}
+
+			void SampleBinAtElev(std::size_t a_bin, float a_elev, float& a_outIn, float& a_outOut) const noexcept
+			{
+				const std::size_t src = srcBin[a_bin];
+				if (rows == 0 || elevStep <= 1e-6f) {
+					a_outIn = lowInnerT[src];
+					a_outOut = lowOuterT[src];
+					return;
+				}
+				const float       e = std::clamp(a_elev, lowElev[src], highElev[src]);
+				const float       fr = (e - minElev) / elevStep;
+				const std::size_t r0 = std::clamp<std::size_t>(static_cast<std::size_t>(std::floor(fr)), 0, rows - 1);
+				const std::size_t r1 = (std::min)(r0 + 1, rows - 1);
+				const float       wr = std::clamp(fr - static_cast<float>(r0), 0.0f, 1.0f);
+
+				const std::size_t idx0 = CellIndex(src, r0);
+				const std::size_t idx1 = CellIndex(src, r1);
+				const bool        v0 = cellInnerT[idx0] >= 0.0f;
+				const bool        v1 = cellInnerT[idx1] >= 0.0f;
+				if (v0 && v1) {
+					a_outIn = (1.0f - wr) * cellInnerT[idx0] + wr * cellInnerT[idx1];
+					a_outOut = (1.0f - wr) * cellOuterT[idx0] + wr * cellOuterT[idx1];
+				} else if (v0) {
+					a_outIn = cellInnerT[idx0];
+					a_outOut = cellOuterT[idx0];
+				} else if (v1) {
+					a_outIn = cellInnerT[idx1];
+					a_outOut = cellOuterT[idx1];
+				} else {
+					const float span = (std::max)(highElev[src] - lowElev[src], 1e-4f);
+					const float t = std::clamp((e - lowElev[src]) / span, 0.0f, 1.0f);
+					a_outIn = (1.0f - t) * lowInnerT[src] + t * highInnerT[src];
+					a_outOut = (1.0f - t) * lowOuterT[src] + t * highOuterT[src];
+				}
+			}
+
+			[[nodiscard]] bool LookupBins(
+				const RE::NiPoint3& a_p,
+				std::size_t&        a_b0,
+				std::size_t&        a_b1,
+				float&              a_w0,
+				float&              a_w1,
+				float&              a_bandWeight,
+				float&              a_lowE,
+				float&              a_highE,
+				float&              a_elev) const noexcept
+			{
+				const float dx = a_p.x - origin.x;
+				const float dy = a_p.y - origin.y;
+				const float dz = a_p.z - origin.z;
+				const float horiz = std::sqrt(dx * dx + dy * dy);
+				if (horiz < 0.25f) {
+					return false;
+				}
+				float angle = std::atan2(dy, dx);
+				if (angle < 0.0f) {
+					angle += kTwoPi;
+				}
+				const float       fb = angle * (static_cast<float>(kBins) / kTwoPi) - 0.5f;  // bin centres sit at b + 0.5
+				const float       fbFloor = std::floor(fb);
+				const float       wb = fb - fbFloor;
+				const auto        binCount = static_cast<std::int64_t>(kBins);
+				const auto        b0 = static_cast<std::size_t>(((static_cast<std::int64_t>(fbFloor) % binCount) + binCount) % binCount);
+				const std::size_t b1 = (b0 + 1) % kBins;
+
+				float       w0 = hasValues[b0] ? 1.0f - wb : 0.0f;
+				float       w1 = hasValues[b1] ? wb : 0.0f;
+				const float sum = w0 + w1;
+				if (sum <= 1e-6f) {
+					return false;
+				}
+				a_bandWeight = w0 * weight[b0] + w1 * weight[b1];
+				w0 /= sum;
+				w1 /= sum;
+				a_b0 = b0;
+				a_b1 = b1;
+				a_w0 = w0;
+				a_w1 = w1;
+				a_lowE = w0 * lowElev[b0] + w1 * lowElev[b1];
+				a_highE = w0 * highElev[b0] + w1 * highElev[b1];
+				a_elev = std::atan2(dz, horiz);
+				return true;
+			}
+
+			// For a point a_p in head space: how far to fit it (0 = untouched, 1 = fully), the band's spherical radii
+			// at its elevation (or nearest band edge in the feather zone), and the skull radius at that band edge.
+			[[nodiscard]] bool Evaluate(const RE::NiPoint3& a_p, Sample& a_out) const noexcept
+			{
+				std::size_t b0 = 0, b1 = 0;
+				float       w0 = 0.0f, w1 = 0.0f, bandWeight = 0.0f, lowE = 0.0f, highE = 0.0f, elev = 0.0f;
+				if (!LookupBins(a_p, b0, b1, w0, w1, bandWeight, lowE, highE, elev)) {
+					return false;
+				}
+
+				if (elev >= lowE && elev <= highE) {
+					float in0 = 0.0f, out0 = 0.0f, in1 = 0.0f, out1 = 0.0f;
+					SampleBinAtElev(b0, elev, in0, out0);
+					SampleBinAtElev(b1, elev, in1, out1);
+					a_out.inBand = true;
+					a_out.alpha = bandWeight;
+					a_out.innerT = w0 * in0 + w1 * in1;
+					a_out.outerT = w0 * out0 + w1 * out1;
+					a_out.hasEdgeHeadT = false;
+					a_out.edgeHeadT = 0.0f;
+					return a_out.alpha > 1e-4f;
+				}
+
+				const bool  isLow = elev < lowE;
+				const float dElev = isLow ? (lowE - elev) : (elev - highE);
+				const float edgeIn = isLow ? (w0 * lowInnerT[b0] + w1 * lowInnerT[b1]) : (w0 * highInnerT[b0] + w1 * highInnerT[b1]);
+				const float edgeOut = isLow ? (w0 * lowOuterT[b0] + w1 * lowOuterT[b1]) : (w0 * highOuterT[b0] + w1 * highOuterT[b1]);
+				const float edgeRefR = hairOverCirclet ? edgeOut : edgeIn;
+				const float arcDist = (std::max)(edgeRefR, 4.0f) * dElev;
+				if (featherHeight <= 1e-4f || arcDist >= featherHeight) {
+					return false;
+				}
+
+				const float u = arcDist / featherHeight;
+				const float vertical = 1.0f - (3.0f * u * u - 2.0f * u * u * u);
+				a_out.inBand = false;
+				a_out.alpha = vertical * bandWeight;
+				a_out.innerT = edgeIn;
+				a_out.outerT = edgeOut;
+
+				const bool  h0 = isLow ? hasLowHead[b0] : hasHighHead[b0];
+				const bool  h1 = isLow ? hasLowHead[b1] : hasHighHead[b1];
+				const float ht0 = isLow ? lowHeadT[b0] : highHeadT[b0];
+				const float ht1 = isLow ? lowHeadT[b1] : highHeadT[b1];
+				if (h0 && h1) {
+					a_out.hasEdgeHeadT = true;
+					a_out.edgeHeadT = w0 * ht0 + w1 * ht1;
+				} else if (h0) {
+					a_out.hasEdgeHeadT = true;
+					a_out.edgeHeadT = ht0;
+				} else if (h1) {
+					a_out.hasEdgeHeadT = true;
+					a_out.edgeHeadT = ht1;
+				} else {
+					a_out.hasEdgeHeadT = false;
+					a_out.edgeHeadT = 0.0f;
+				}
+				return a_out.alpha > 1e-4f;
+			}
+
+			[[nodiscard]] bool SampleInBand(
+				const RE::NiPoint3& a_p,
+				float&              a_outInnerT,
+				float&              a_outOuterT,
+				float&              a_outWeight) const noexcept
+			{
+				std::size_t b0 = 0, b1 = 0;
+				float       w0 = 0.0f, w1 = 0.0f, bandWeight = 0.0f, lowE = 0.0f, highE = 0.0f, elev = 0.0f;
+				if (!LookupBins(a_p, b0, b1, w0, w1, bandWeight, lowE, highE, elev)) {
+					return false;
+				}
+				if (bandWeight <= 0.1f || elev < lowE || elev > highE) {
+					return false;
+				}
+				float in0 = 0.0f, out0 = 0.0f, in1 = 0.0f, out1 = 0.0f;
+				SampleBinAtElev(b0, elev, in0, out0);
+				SampleBinAtElev(b1, elev, in1, out1);
+				a_outInnerT = w0 * in0 + w1 * in1;
+				a_outOuterT = w0 * out0 + w1 * out1;
+				a_outWeight = bandWeight;
+				return true;
+			}
+
+			[[nodiscard]] float ArcDistFromBand(const RE::NiPoint3& a_p) const noexcept
+			{
+				std::size_t b0 = 0, b1 = 0;
+				float       w0 = 0.0f, w1 = 0.0f, bandWeight = 0.0f, lowE = 0.0f, highE = 0.0f, elev = 0.0f;
+				if (!LookupBins(a_p, b0, b1, w0, w1, bandWeight, lowE, highE, elev)) {
+					return 1e30f;
+				}
+				if (elev >= lowE && elev <= highE) {
+					return 0.0f;
+				}
+				const bool  isLow = elev < lowE;
+				const float dElev = isLow ? (lowE - elev) : (elev - highE);
+				const float edgeIn = isLow ? (w0 * lowInnerT[b0] + w1 * lowInnerT[b1]) : (w0 * highInnerT[b0] + w1 * highInnerT[b1]);
+				const float edgeOut = isLow ? (w0 * lowOuterT[b0] + w1 * lowOuterT[b1]) : (w0 * highOuterT[b0] + w1 * highOuterT[b1]);
+				const float edgeRefR = hairOverCirclet ? edgeOut : edgeIn;
+				return (std::max)(edgeRefR, 4.0f) * dElev;
+			}
+		};
+
+		constexpr float       kCircletElevStep = 0.015f;       // ~0.86 deg (~0.11 Skyrim units at R=7.5)
+		constexpr std::size_t kCircletMaxRows = 128;
+		constexpr float       kCircletMaxThickness = 2.5f;     // per-row cap along the cranium-normal ray
+		constexpr std::size_t kCircletGapFillBins = 10;        // 20 degrees: hair eases back past the ends of an open circlet
+		constexpr float       kCircletSkullSafeFloor = 0.08f;  // safe clearance outside scalp in Mode 1
+		constexpr float       kCircletSkullTightFloor = 0.03f; // minimum scalp clearance when band sits close to skin
+
+		CircletProfile BuildCircletProfile(
+			const HelmetBVH&             a_circletBVH,
+			const std::vector<Triangle>& a_circletTris,
+			const HelmetBVH&             a_headBVH,
+			const RE::NiPoint3&          a_origin,
+			bool                         a_hairOverCirclet,
+			float                        a_featherHeight)
+		{
+			constexpr std::size_t kBins = CircletProfile::kBins;
+
+			CircletProfile profile;
+			profile.origin = a_origin;
+			profile.featherHeight = a_featherHeight;
+			profile.hairOverCirclet = a_hairOverCirclet;
+			if (a_circletBVH.Empty() || a_circletTris.empty()) {
+				return profile;
+			}
+
+			float minE = 1e30f;
+			float maxE = -1e30f;
+			for (const auto& tri : a_circletTris) {
+				for (const RE::NiPoint3& v : { tri.v0, tri.v1, tri.v2 }) {
+					const float dx = v.x - a_origin.x;
+					const float dy = v.y - a_origin.y;
+					const float dz = v.z - a_origin.z;
+					const float horiz = std::sqrt(dx * dx + dy * dy);
+					if (horiz < 0.25f) {
+						continue;
+					}
+					const float e = std::atan2(dz, horiz);
+					minE = (std::min)(minE, e);
+					maxE = (std::max)(maxE, e);
+				}
+			}
+			if (minE > maxE) {
+				return profile;
+			}
+			minE = std::clamp(minE - 0.01f, -1.5f, 1.5f);
+			maxE = std::clamp(maxE + 0.01f, -1.5f, 1.5f);
+			if (maxE <= minE + 1e-4f) {
+				minE = std::clamp(minE - 0.02f, -1.5f, 1.5f);
+				maxE = std::clamp(maxE + 0.02f, -1.5f, 1.5f);
+			}
+
+			const std::size_t rows = std::clamp<std::size_t>(
+				static_cast<std::size_t>(std::ceil((maxE - minE) / kCircletElevStep)) + 1,
+				2,
+				kCircletMaxRows);
+			const float elevStep = (maxE - minE) / static_cast<float>(rows - 1);
+			profile.minElev = minE;
+			profile.maxElev = maxE;
+			profile.elevStep = elevStep;
+			profile.rows = rows;
+			profile.cellInnerT.assign(kBins * rows, -1.0f);
+			profile.cellOuterT.assign(kBins * rows, -1.0f);
+
+			for (std::size_t b = 0; b < kBins; ++b) {
+				const float angle = (static_cast<float>(b) + 0.5f) * (CircletProfile::kTwoPi / static_cast<float>(kBins));
+				const float cosA = std::cos(angle);
+				const float sinA = std::sin(angle);
+
+				std::size_t lowRow = rows;
+				std::size_t highRow = 0;
+				for (std::size_t r = 0; r < rows; ++r) {
+					const float        elev = minE + static_cast<float>(r) * elevStep;
+					const float        cosE = std::cos(elev);
+					const RE::NiPoint3 dir(cosE * cosA, cosE * sinA, std::sin(elev));
+					float              tIn = 0.0f;
+					float              tOut = 0.0f;
+					if (a_circletBVH.IntersectClosest(a_origin, dir, kMinHitDist, 64.0f, tIn)) {
+						const float rawOut = a_circletBVH.IntersectFarthest(a_origin, dir, kMinHitDist, 64.0f, tOut) ? tOut : tIn;
+						const std::size_t idx = profile.CellIndex(b, r);
+						profile.cellInnerT[idx] = tIn;
+						profile.cellOuterT[idx] = (std::min)(rawOut, tIn + kCircletMaxThickness);
+						lowRow = (std::min)(lowRow, r);
+						highRow = (std::max)(highRow, r);
+					}
+				}
+				if (lowRow > highRow) {
+					continue;
+				}
+
+				// Fill any internal filigree gap rows strictly between lowRow and highRow by linear interpolation.
+				std::size_t prevHit = lowRow;
+				for (std::size_t r = lowRow + 1; r <= highRow; ++r) {
+					if (profile.cellInnerT[profile.CellIndex(b, r)] >= 0.0f) {
+						if (r > prevHit + 1) {
+							const std::size_t iPrev = profile.CellIndex(b, prevHit);
+							const std::size_t iCurr = profile.CellIndex(b, r);
+							const float       span = static_cast<float>(r - prevHit);
+							for (std::size_t g = prevHit + 1; g < r; ++g) {
+								const float       t = static_cast<float>(g - prevHit) / span;
+								const std::size_t iGap = profile.CellIndex(b, g);
+								profile.cellInnerT[iGap] = (1.0f - t) * profile.cellInnerT[iPrev] + t * profile.cellInnerT[iCurr];
+								profile.cellOuterT[iGap] = (1.0f - t) * profile.cellOuterT[iPrev] + t * profile.cellOuterT[iCurr];
+							}
+						}
+						prevHit = r;
+					}
+				}
+
+				const float lowE = minE + static_cast<float>(lowRow) * elevStep;
+				const float highE = minE + static_cast<float>(highRow) * elevStep;
+				const std::size_t iLow = profile.CellIndex(b, lowRow);
+				const std::size_t iHigh = profile.CellIndex(b, highRow);
+
+				profile.lowElev[b] = lowE;
+				profile.highElev[b] = highE;
+				profile.lowInnerT[b] = profile.cellInnerT[iLow];
+				profile.lowOuterT[b] = profile.cellOuterT[iLow];
+				profile.highInnerT[b] = profile.cellInnerT[iHigh];
+				profile.highOuterT[b] = profile.cellOuterT[iHigh];
+
+				if (!a_headBVH.Empty()) {
+					const float        cosLow = std::cos(lowE);
+					const RE::NiPoint3 dirLow(cosLow * cosA, cosLow * sinA, std::sin(lowE));
+					float              tHead = 0.0f;
+					if (a_headBVH.IntersectFarthest(a_origin, dirLow, kMinHitDist, 64.0f, tHead)) {
+						profile.lowHeadT[b] = tHead;
+						profile.hasLowHead[b] = true;
+					}
+					const float        cosHigh = std::cos(highE);
+					const RE::NiPoint3 dirHigh(cosHigh * cosA, cosHigh * sinA, std::sin(highE));
+					if (a_headBVH.IntersectFarthest(a_origin, dirHigh, kMinHitDist, 64.0f, tHead)) {
+						profile.highHeadT[b] = tHead;
+						profile.hasHighHead[b] = true;
+					}
+				}
+
+				profile.weight[b] = 1.0f;
+				profile.hasBand[b] = true;
+				profile.hasValues[b] = true;
+				profile.srcBin[b] = b;
+				++profile.bandBins;
+			}
+
+			if (profile.bandBins == 0) {
+				return profile;
+			}
+			profile.valid = true;
+
+			// One circular smoothing pass over the band, keeping sharp elevation changes (ornaments, open ends).
+			{
+				const auto lowE = profile.lowElev;
+				const auto highE = profile.highElev;
+				const auto lowIn = profile.lowInnerT;
+				const auto lowOut = profile.lowOuterT;
+				const auto lowH = profile.lowHeadT;
+				const auto hasLowH = profile.hasLowHead;
+				const auto highIn = profile.highInnerT;
+				const auto highOut = profile.highOuterT;
+				const auto highH = profile.highHeadT;
+				const auto hasHighH = profile.hasHighHead;
+				const auto oldCellIn = profile.cellInnerT;
+				const auto oldCellOut = profile.cellOuterT;
+
+				for (std::size_t b = 0; b < kBins; ++b) {
+					if (!profile.hasBand[b]) {
+						continue;
+					}
+					const std::size_t prev = (b + kBins - 1) % kBins;
+					const std::size_t next = (b + 1) % kBins;
+					const bool        usePrev = profile.hasBand[prev] &&
+					                     std::abs(lowE[prev] - lowE[b]) < 0.15f &&
+					                     std::abs(highE[prev] - highE[b]) < 0.15f;
+					const bool        useNext = profile.hasBand[next] &&
+					                     std::abs(lowE[next] - lowE[b]) < 0.15f &&
+					                     std::abs(highE[next] - highE[b]) < 0.15f;
+
+					float sumLowE = lowE[b] * 2.0f;
+					float sumHighE = highE[b] * 2.0f;
+					float sumLowIn = lowIn[b] * 2.0f;
+					float sumLowOut = lowOut[b] * 2.0f;
+					float sumHighIn = highIn[b] * 2.0f;
+					float sumHighOut = highOut[b] * 2.0f;
+					float w = 2.0f;
+
+					float sumLowH = hasLowH[b] ? lowH[b] * 2.0f : 0.0f;
+					float wLowH = hasLowH[b] ? 2.0f : 0.0f;
+					float sumHighH = hasHighH[b] ? highH[b] * 2.0f : 0.0f;
+					float wHighH = hasHighH[b] ? 2.0f : 0.0f;
+
+					const auto addBin = [&](std::size_t a_n) {
+						sumLowE += lowE[a_n];
+						sumHighE += highE[a_n];
+						sumLowIn += lowIn[a_n];
+						sumLowOut += lowOut[a_n];
+						sumHighIn += highIn[a_n];
+						sumHighOut += highOut[a_n];
+						w += 1.0f;
+						if (hasLowH[a_n]) {
+							sumLowH += lowH[a_n];
+							wLowH += 1.0f;
+						}
+						if (hasHighH[a_n]) {
+							sumHighH += highH[a_n];
+							wHighH += 1.0f;
+						}
+					};
+					if (usePrev) addBin(prev);
+					if (useNext) addBin(next);
+
+					profile.lowElev[b] = sumLowE / w;
+					profile.highElev[b] = sumHighE / w;
+					profile.lowInnerT[b] = sumLowIn / w;
+					profile.lowOuterT[b] = sumLowOut / w;
+					profile.highInnerT[b] = sumHighIn / w;
+					profile.highOuterT[b] = sumHighOut / w;
+					if (wLowH > 0.0f) {
+						profile.lowHeadT[b] = sumLowH / wLowH;
+						profile.hasLowHead[b] = true;
+					}
+					if (wHighH > 0.0f) {
+						profile.highHeadT[b] = sumHighH / wHighH;
+						profile.hasHighHead[b] = true;
+					}
+
+					for (std::size_t r = 0; r < rows; ++r) {
+						const std::size_t idx = profile.CellIndex(b, r);
+						if (oldCellIn[idx] < 0.0f) {
+							continue;
+						}
+						float sIn = oldCellIn[idx] * 2.0f;
+						float sOut = oldCellOut[idx] * 2.0f;
+						float cw = 2.0f;
+						if (usePrev) {
+							const std::size_t ip = profile.CellIndex(prev, r);
+							if (oldCellIn[ip] >= 0.0f) {
+								sIn += oldCellIn[ip];
+								sOut += oldCellOut[ip];
+								cw += 1.0f;
+							}
+						}
+						if (useNext) {
+							const std::size_t in = profile.CellIndex(next, r);
+							if (oldCellIn[in] >= 0.0f) {
+								sIn += oldCellIn[in];
+								sOut += oldCellOut[in];
+								cw += 1.0f;
+							}
+						}
+						profile.cellInnerT[idx] = sIn / cw;
+						profile.cellOuterT[idx] = sOut / cw;
+					}
+				}
+			}
+
+			// Past the ends of an open circlet, ease the fit out over a few bins instead of stopping at a step.
+			const auto hasBand = profile.hasBand;
+			for (std::size_t b = 0; b < kBins; ++b) {
+				if (hasBand[b]) {
+					continue;
+				}
+				for (std::size_t d = 1; d <= kCircletGapFillBins; ++d) {
+					const std::size_t prev = (b + kBins - d) % kBins;
+					const std::size_t next = (b + d) % kBins;
+					const std::size_t src = hasBand[prev] ? prev : (hasBand[next] ? next : kBins);
+					if (src == kBins) {
+						continue;
+					}
+					const float u = static_cast<float>(d) / static_cast<float>(kCircletGapFillBins + 1);
+					profile.lowElev[b] = profile.lowElev[src];
+					profile.highElev[b] = profile.highElev[src];
+					profile.lowInnerT[b] = profile.lowInnerT[src];
+					profile.lowOuterT[b] = profile.lowOuterT[src];
+					profile.lowHeadT[b] = profile.lowHeadT[src];
+					profile.hasLowHead[b] = profile.hasLowHead[src];
+					profile.highInnerT[b] = profile.highInnerT[src];
+					profile.highOuterT[b] = profile.highOuterT[src];
+					profile.highHeadT[b] = profile.highHeadT[src];
+					profile.hasHighHead[b] = profile.hasHighHead[src];
+					profile.weight[b] = 1.0f - (3.0f * u * u - 2.0f * u * u * u);
+					profile.hasValues[b] = true;
+					profile.srcBin[b] = src;
+					break;
+				}
+			}
+			return profile;
+		}
+
+		// Applies the circlet fit after the helmet push (a_push, for a_vHead), along a spherical ray from the
+		// cranium center. Circlet over hair: moves hair in under the band, never into the scalp unless the band itself
+		// sits on the skin. Hair over circlet: moves hair out past the band, but never out through the helmet or hood.
+		VertexPushResult ApplyCircletFit(
+			const RE::NiPoint3&     a_vHead,
+			const VertexPushResult& a_push,
+			const CircletProfile&   a_profile,
+			const HelmetBVH&        a_headBVH,
+			const HelmetBVH&        a_helmetBVH,
+			float                   a_margin)
+		{
+			const RE::NiPoint3 p = a_push.pushed ? a_push.newHeadPos : a_vHead;
+			const RE::NiPoint3 vec = p - a_profile.origin;
+			const float        dist = vec.Length();
+			if (dist < kMinRayDist) {
+				return a_push;
+			}
+
+			CircletProfile::Sample sample;
+			if (!a_profile.Evaluate(p, sample)) {
+				return a_push;
+			}
+
+			const RE::NiPoint3& rayOrigin = a_profile.origin;
+			const RE::NiPoint3  dir = vec / dist;
+			float               tHead = 0.0f;
+			const bool          hasHeadHit = !a_headBVH.Empty() &&
+			                        a_headBVH.IntersectFarthest(rayOrigin, dir, kMinHitDist, 64.0f, tHead);
+
+			float newDist = dist;
+			bool  skullClamped = false;
+			if (!a_profile.hairOverCirclet) {
+				if (hasHeadHit && dist <= tHead) {
+					return a_push;
+				}
+
+				float target = sample.innerT - a_margin;
+				if (!sample.inBand && hasHeadHit && sample.hasEdgeHeadT) {
+					const float edgeTarget = (std::max)(sample.innerT - a_margin, sample.edgeHeadT + kCircletSkullSafeFloor);
+					const float edgeClearance = (std::max)(edgeTarget - sample.edgeHeadT, kCircletSkullSafeFloor);
+					target = tHead + edgeClearance;
+				}
+
+				if (hasHeadHit) {
+					float floor = tHead + kCircletSkullSafeFloor;
+					if (sample.inBand && sample.outerT > tHead + kCircletSkullTightFloor && sample.outerT < floor + 0.05f) {
+						floor = (std::max)(tHead + kCircletSkullTightFloor, sample.outerT - 0.05f);
+					}
+					floor = (std::min)(floor, dist);
+					if (target < floor) {
+						target = floor;
+						skullClamped = true;
+					}
+				}
+
+				target = (std::max)(target, kMinRadius);
+				if (target >= dist) {
+					return a_push;
+				}
+				newDist = dist - sample.alpha * (dist - target);
+			} else {
+				float target = sample.outerT + a_margin;
+				if (!sample.inBand && hasHeadHit && sample.hasEdgeHeadT) {
+					const float edgeClearance = (std::max)((sample.outerT + a_margin) - sample.edgeHeadT, 0.0f);
+					target = tHead + edgeClearance;
+				}
+				if (dist >= target) {
+					return a_push;
+				}
+				newDist = dist + sample.alpha * (target - dist);
+				float hitT = 0.0f;
+				if (!a_helmetBVH.Empty() && a_helmetBVH.IntersectClosest(rayOrigin, dir, kMinHitDist, newDist + a_margin, hitT)) {
+					newDist = (std::max)(dist, (std::min)(newDist, hitT - a_margin));
+				}
+			}
+
+			if (std::abs(newDist - dist) < 1e-4f) {
+				return a_push;
+			}
+			VertexPushResult res = a_push;
+			res.newHeadPos = rayOrigin + dir * newDist;
+			res.pushDist = (res.newHeadPos - a_vHead).Length();
+			res.pushed = true;
+			res.circlet = true;
+			res.skullClamped = res.skullClamped || skullClamped;
+			return res;
+		}
+
+		std::vector<std::uint16_t> CollectShapeTriangleIndices(RE::BSGeometry* a_geom, std::uint32_t a_vertCount)
+		{
+			std::vector<std::uint16_t> outIndices;
+			if (!a_geom || a_vertCount == 0) {
+				return outIndices;
+			}
+
+			const auto& geomData = a_geom->GetGeometryRuntimeData();
+			const auto* skinInst = geomData.skinInstance.get();
+			const auto* skinPart = skinInst ? skinInst->skinPartition.get() : nullptr;
+
+			std::unordered_set<const RE::BSGraphics::TriShape*> seenTD;
+			auto appendTD = [&](
+								RE::BSGraphics::TriShape* a_td,
+								const std::uint16_t*      a_triList,
+								const std::uint16_t*      a_vertexMap,
+								std::uint16_t             a_partVerts,
+								std::uint16_t             a_partTris) {
+				if (!a_td || !a_td->indexBuffer || !seenTD.insert(a_td).second) {
+					return;
+				}
+				REX::W32::D3D11_BUFFER_DESC ibDesc{};
+				reinterpret_cast<REX::W32::ID3D11Buffer*>(a_td->indexBuffer)->GetDesc(&ibDesc);
+				const std::uint32_t ibBytes = ibDesc.byteWidth;
+				if (ibBytes < 6 || (ibBytes % sizeof(std::uint16_t)) != 0) {
+					return;
+				}
+				const std::uint32_t  totalIdxCount = ibBytes / sizeof(std::uint16_t);
+				const std::uint16_t* safeTriList =
+					(a_triList && static_cast<std::uint32_t>(a_partTris) * 3u >= totalIdxCount) ? a_triList : nullptr;
+				std::vector<std::uint16_t> partIndices = BuildGlobalPartitionIndices(
+					a_td->rawIndexData,
+					safeTriList,
+					a_vertexMap,
+					a_partVerts,
+					totalIdxCount,
+					a_vertCount);
+				if (partIndices.size() == totalIdxCount) {
+					outIndices.insert(outIndices.end(), partIndices.begin(), partIndices.end());
+				}
+			};
+
+			if (skinPart && skinPart->partitions.data() && skinPart->numPartitions > 0) {
+				const auto*         parts = skinPart->partitions.data();
+				const std::uint32_t numParts = (std::min)(skinPart->numPartitions, 256u);
+				for (std::uint32_t p = 0; p < numParts; ++p) {
+					const auto& part = parts[p];
+					appendTD(part.buffData, part.triList, part.vertexMap, part.vertices, part.triangles);
+				}
+			}
+			if (auto* rd = geomData.rendererData) {
+				appendTD(rd, nullptr, nullptr, 0, 0);
+			}
+			return outIndices;
+		}
+
+		struct CircletStraddleResult
+		{
+			std::vector<bool> adjusted;
+			std::uint32_t     adjustedCount{ 0 };
+		};
+
+		CircletStraddleResult ApplyCircletTriangleClearance(
+			const CircletProfile&             a_profile,
+			const HelmetBVH&                  a_headBVH,
+			const HelmetBVH&                  a_helmetBVH,
+			float                             a_margin,
+			const std::vector<std::uint16_t>& a_indices,
+			std::vector<RE::NiPoint3>&        a_fittedHead,
+			const std::vector<bool>&          a_valid)
+		{
+			CircletStraddleResult out;
+			const std::size_t     vertCount = a_fittedHead.size();
+			const std::size_t     triCount = a_indices.size() / 3;
+			if (!a_profile.valid || vertCount == 0 || triCount == 0 || a_valid.size() < vertCount) {
+				return out;
+			}
+
+			const float influenceArc = (std::max)(a_profile.featherHeight, 3.0f);
+			std::vector<float> vertArcDist(vertCount, 1e30f);
+			for (std::size_t v = 0; v < vertCount; ++v) {
+				if (a_valid[v]) {
+					vertArcDist[v] = a_profile.ArcDistFromBand(a_fittedHead[v]);
+				}
+			}
+
+			std::vector<float> extraDelta(vertCount, 0.0f);
+			std::vector<float> maxEdgeLen(vertCount, 0.0f);
+
+			const auto testSample = [&](const RE::NiPoint3& a_s, float a_edgeLen, std::initializer_list<std::size_t> a_verts) {
+				float inT = 0.0f, outT = 0.0f, bandW = 0.0f;
+				if (!a_profile.SampleInBand(a_s, inT, outT, bandW)) {
+					return;
+				}
+				const float distS = (a_s - a_profile.origin).Length();
+				if (a_profile.hairOverCirclet) {
+					const float need = outT + a_margin - distS;
+					if (need > 0.01f) {
+						const float push = (std::min)(need * bandW * 1.05f, 3.0f);
+						for (const std::size_t v : a_verts) {
+							if (vertArcDist[v] <= influenceArc) {
+								extraDelta[v] = (std::max)(extraDelta[v], push);
+							}
+						}
+					}
+				} else {
+					const float poke = distS - (outT - 0.08f);
+					if (poke > 0.01f) {
+						const float pull = (std::min)(poke * bandW, 3.0f);
+						for (const std::size_t v : a_verts) {
+							if (vertArcDist[v] <= influenceArc) {
+								extraDelta[v] = (std::max)(extraDelta[v], pull);
+								maxEdgeLen[v] = (std::max)(maxEdgeLen[v], a_edgeLen);
+							}
+						}
+					}
+				}
+			};
+
+			for (std::size_t t = 0; t < triCount; ++t) {
+				const std::size_t i0 = a_indices[t * 3 + 0];
+				const std::size_t i1 = a_indices[t * 3 + 1];
+				const std::size_t i2 = a_indices[t * 3 + 2];
+				if (i0 >= vertCount || i1 >= vertCount || i2 >= vertCount ||
+				    !a_valid[i0] || !a_valid[i1] || !a_valid[i2] ||
+				    (i0 == i1 && i1 == i2)) {
+					continue;
+				}
+				if (vertArcDist[i0] > influenceArc && vertArcDist[i1] > influenceArc && vertArcDist[i2] > influenceArc) {
+					continue;
+				}
+
+				const RE::NiPoint3& p0 = a_fittedHead[i0];
+				const RE::NiPoint3& p1 = a_fittedHead[i1];
+				const RE::NiPoint3& p2 = a_fittedHead[i2];
+				const float         l01 = (p1 - p0).Length();
+				const float         l12 = (p2 - p1).Length();
+				const float         l20 = (p0 - p2).Length();
+				if (l01 > 8.0f || l12 > 8.0f || l20 > 8.0f) {
+					continue;
+				}
+
+				for (const float u : { 0.25f, 0.50f, 0.75f }) {
+					testSample(p0 + (p1 - p0) * u, l01, { i0, i1 });
+					testSample(p1 + (p2 - p1) * u, l12, { i1, i2 });
+					testSample(p2 + (p0 - p2) * u, l20, { i2, i0 });
+				}
+				const float maxL = (std::max)({ l01, l12, l20 });
+				testSample((p0 + p1 + p2) * (1.0f / 3.0f), maxL, { i0, i1, i2 });
+			}
+
+			for (std::size_t v = 0; v < vertCount; ++v) {
+				if (extraDelta[v] <= 1e-4f || !a_valid[v]) {
+					continue;
+				}
+				const RE::NiPoint3 vec = a_fittedHead[v] - a_profile.origin;
+				const float        dist = vec.Length();
+				if (dist < kMinRayDist) {
+					continue;
+				}
+				const RE::NiPoint3 dir = vec / dist;
+				float              newDist = dist;
+				if (a_profile.hairOverCirclet) {
+					newDist = dist + extraDelta[v];
+					float hitT = 0.0f;
+					if (!a_helmetBVH.Empty() && a_helmetBVH.IntersectClosest(a_profile.origin, dir, kMinHitDist, newDist + a_margin, hitT)) {
+						newDist = (std::max)(dist, (std::min)(newDist, hitT - a_margin));
+					}
+				} else {
+					newDist = dist - extraDelta[v];
+					float floor = kMinRadius;
+					float tHead = 0.0f;
+					if (!a_headBVH.Empty() && a_headBVH.IntersectFarthest(a_profile.origin, dir, kMinHitDist, 64.0f, tHead)) {
+						const float L = maxEdgeLen[v];
+						const float sag = (L * L) / (8.0f * (std::max)(tHead, 4.0f));
+						floor = tHead + kCircletSkullSafeFloor + sag;
+					}
+					floor = (std::min)(floor, dist);
+					newDist = (std::max)(newDist, floor);
+				}
+
+				if (std::abs(newDist - dist) > 1e-4f) {
+					a_fittedHead[v] = a_profile.origin + dir * newDist;
+					if (out.adjusted.empty()) {
+						out.adjusted.assign(vertCount, false);
+					}
+					out.adjusted[v] = true;
+					++out.adjustedCount;
+				}
+			}
+			return out;
 		}
 
 		enum class HairTrimMode : std::uint8_t
@@ -3356,6 +4167,7 @@ namespace DynamicHelmetHair::HairSolver
 	SolveOutcome ApplyAntiClipping(
 		RE::Actor*                                 a_actor,
 		RE::TESObjectARMO*                         a_headgear,
+		RE::TESObjectARMO*                         a_circlet,
 		RE::BSFaceGenNiNode*                       a_faceNode,
 		const std::vector<RE::BSDynamicTriShape*>& a_dynamicHairShapes,
 		const std::vector<RE::BSGeometry*>&        a_staticHairGeoms,
@@ -3363,8 +4175,9 @@ namespace DynamicHelmetHair::HairSolver
 		bool                                       a_forceOpenHelmet,
 		bool                                       a_hasBodySlot)
 	{
-		if (!a_actor || !a_headgear || (a_dynamicHairShapes.empty() && a_staticHairGeoms.empty())) {
-			return a_isPreClassifiedHood && !a_forceOpenHelmet && Settings::GetHoodHairMode() == 1
+		const std::int32_t circletMode = a_circlet ? Settings::GetCircletMode() : 0;
+		if (!a_actor || (!a_headgear && circletMode == 0) || (a_dynamicHairShapes.empty() && a_staticHairGeoms.empty())) {
+			return a_headgear && a_isPreClassifiedHood && !a_forceOpenHelmet && Settings::GetHoodHairMode() == 1
 			           ? SolveOutcome::kAppliedHoodMode
 			           : SolveOutcome::kAppliedOpenHelmet;
 		}
@@ -3375,15 +4188,23 @@ namespace DynamicHelmetHair::HairSolver
 		const float      smpPushMargin = Settings::GetSmpPushMargin();
 		const bool       debugLog = Settings::IsDebugLogging();
 
+		// The helmet or hood (a_headgear) is optional when a circlet is fitted: the circlet can be worn alone.
 		AABB helmetAABB;
-		auto helmetTris = ExtractHelmetTrianglesInHeadSpace(a_actor, a_headgear, a_hasBodySlot, helmetAABB);
-		if (helmetTris.empty()) {
+		auto helmetTris = a_headgear ? ExtractHelmetTrianglesInHeadSpace(a_actor, a_headgear, a_hasBodySlot, helmetAABB) : std::vector<Triangle>{};
+		if (a_headgear && helmetTris.empty()) {
+			return SolveOutcome::kNoHelmetGeometry;
+		}
+		AABB circletAABB;
+		auto circletTris = circletMode != 0 ? ExtractHelmetTrianglesInHeadSpace(a_actor, a_circlet, false, circletAABB) : std::vector<Triangle>{};
+		const bool hasHelmet = !helmetTris.empty();
+		const bool hasCirclet = !circletTris.empty();
+		if (!hasHelmet && !hasCirclet) {
 			return SolveOutcome::kNoHelmetGeometry;
 		}
 
 		const std::int32_t hoodModeSetting = Settings::GetHoodHairMode();
-		const bool         drapeHood = !a_forceOpenHelmet && (helmetAABB.min.z < Settings::GetHoodDrapeThresholdZ());
-		const bool         detectedAsHood = !a_forceOpenHelmet && (a_isPreClassifiedHood || drapeHood);
+		const bool         drapeHood = hasHelmet && !a_forceOpenHelmet && (helmetAABB.min.z < Settings::GetHoodDrapeThresholdZ());
+		const bool         detectedAsHood = hasHelmet && !a_forceOpenHelmet && (a_isPreClassifiedHood || drapeHood);
 
 		if (detectedAsHood && hoodModeSetting == 0) {
 			if (debugLog) {
@@ -3400,7 +4221,7 @@ namespace DynamicHelmetHair::HairSolver
 		const bool  activeHoodMode = detectedAsHood && (hoodModeSetting == 1);
 		const float rimFeatherHeight = activeHoodMode ? 0.0f : Settings::GetRimFeatherHeight();
 		const float rimSlopeFactor = activeHoodMode ? 0.0f : Settings::GetRimSlopeFactor();
-		const bool  lockCoveredSmp = !activeHoodMode && Settings::IsLockCoveredSmpHair();
+		const bool  lockCoveredSmp = hasHelmet && !activeHoodMode && Settings::IsLockCoveredSmpHair();
 		const float smpLockBlendDist = Settings::GetSmpLockBlendDistance();
 
 		{
@@ -3417,7 +4238,7 @@ namespace DynamicHelmetHair::HairSolver
 		}
 
 		const auto totalHelmetTris = helmetTris.size();
-		if (debugLog) {
+		if (debugLog && hasHelmet) {
 			logs::info(
 				"  [HairSolver] Actor 0x{:08X} Helmet '{}' totalTris={} hood={} (pre={} drape={} mode={}) headBoneSpaceAABB min=({:.2f}, {:.2f}, {:.2f}) max=({:.2f}, {:.2f}, {:.2f})",
 				actorID,
@@ -3436,11 +4257,77 @@ namespace DynamicHelmetHair::HairSolver
 
 		HelmetBVH           headBVH;
 		std::size_t         headTriCount = 0;
-		const RE::NiPoint3  origin = BuildHeadContextInHeadSpace(a_actor, a_faceNode, helmetAABB, headBVH, headTriCount);
+		AABB                headAABB;
+		const RE::NiPoint3  origin = BuildHeadContextInHeadSpace(a_actor, a_faceNode, hasHelmet ? helmetAABB : circletAABB, headBVH, headTriCount, &headAABB);
+
+		RE::NiPoint3 circletOrigin = origin;
+		if (headAABB.IsValid()) {
+			const float halfWidth = 0.5f * (headAABB.max.x - headAABB.min.x);
+			const float maxCraniumZ = (std::max)(origin.z, headAABB.max.z - 2.0f);
+			circletOrigin.z = std::clamp(headAABB.max.z - halfWidth, origin.z, maxCraniumZ);
+		} else if (circletAABB.IsValid()) {
+			circletOrigin.z = std::clamp(0.5f * (circletAABB.min.z + circletAABB.max.z), origin.z, origin.z + 4.0f);
+		}
+
+		CircletProfile circletProfile;
+		if (hasCirclet) {
+			const std::size_t circletTriCount = circletTris.size();
+			HelmetBVH         circletBVH;
+			circletBVH.Build(circletTris);
+			circletProfile = BuildCircletProfile(circletBVH, circletTris, headBVH, circletOrigin, circletMode == 2, Settings::GetCircletFeatherHeight());
+			if (debugLog) {
+				float lowE = 1e30f, highE = -1e30f, minIn = 1e30f, maxIn = -1e30f, minOut = 1e30f, maxOut = -1e30f, maxThick = 0.0f;
+				for (std::size_t b = 0; b < CircletProfile::kBins; ++b) {
+					if (circletProfile.hasBand[b]) {
+						lowE = (std::min)(lowE, circletProfile.lowElev[b]);
+						highE = (std::max)(highE, circletProfile.highElev[b]);
+					}
+				}
+				for (std::size_t i = 0; i < circletProfile.cellInnerT.size(); ++i) {
+					if (circletProfile.cellInnerT[i] >= 0.0f) {
+						minIn = (std::min)(minIn, circletProfile.cellInnerT[i]);
+						maxIn = (std::max)(maxIn, circletProfile.cellInnerT[i]);
+						minOut = (std::min)(minOut, circletProfile.cellOuterT[i]);
+						maxOut = (std::max)(maxOut, circletProfile.cellOuterT[i]);
+						maxThick = (std::max)(maxThick, circletProfile.cellOuterT[i] - circletProfile.cellInnerT[i]);
+					}
+				}
+				constexpr float kRadToDeg = 57.2957795f;
+				logs::info(
+					"  [HairSolver:Circlet] Actor 0x{:08X} Circlet '{}' tris={} mode={} ({}) origin=({:.2f},{:.2f},{:.2f}) bandBins={}/{} rows={} elev=[{:.1f}d, {:.1f}d] innerT=[{:.2f}, {:.2f}] outerT=[{:.2f}, {:.2f}] maxThickness={:.2f} feather={:.2f} | with helmet={} hood={}",
+					actorID,
+					SafeStr(a_circlet->GetName()),
+					circletTriCount,
+					circletMode,
+					circletMode == 2 ? "hair over circlet" : "circlet over hair",
+					circletProfile.origin.x,
+					circletProfile.origin.y,
+					circletProfile.origin.z,
+					circletProfile.bandBins,
+					CircletProfile::kBins,
+					circletProfile.rows,
+					lowE * kRadToDeg,
+					highE * kRadToDeg,
+					minIn,
+					maxIn,
+					minOut,
+					maxOut,
+					maxThick,
+					circletProfile.featherHeight,
+					hasHelmet,
+					activeHoodMode);
+			}
+		} else if (circletMode != 0 && debugLog) {
+			logs::info(
+				"  [HairSolver:Circlet] Actor 0x{:08X} Circlet '{}' has no head-skinned triangles (yet) — fitting without it",
+				actorID,
+				SafeStr(a_circlet->GetName()));
+		}
+
 		AzimuthalRimProfile rimProfile;
 		HelmetCoverGrid     coverGrid;
-		const bool          wantRimProfile = !activeHoodMode && (rimFeatherHeight > 0.0f || rimSlopeFactor > 0.0f);
-		const bool          closeEarOpenings = !activeHoodMode && Settings::IsCloseEarOpenings();
+		const bool          wantRimProfile = hasHelmet && !activeHoodMode && (rimFeatherHeight > 0.0f || rimSlopeFactor > 0.0f);
+		const bool          closeEarOpenings = hasHelmet && !activeHoodMode && Settings::IsCloseEarOpenings();
 		if (wantRimProfile || closeEarOpenings) {
 			coverGrid = SampleHelmetCoverGrid(bvh, origin, helmetAABB, closeEarOpenings);
 			if (closeEarOpenings) {
@@ -3486,7 +4373,7 @@ namespace DynamicHelmetHair::HairSolver
 		const HelmetCoverGrid* closedOpenings = coverGrid.closedCells > 0 ? &coverGrid : nullptr;
 
 		// Fitted positions per hair geometry, for hiding hair that would still reach outside the helmet shell.
-		const bool          hideOutsideShell = !activeHoodMode && Settings::IsHideHairOutsideHelmet();
+		const bool          hideOutsideShell = hasHelmet && !activeHoodMode && Settings::IsHideHairOutsideHelmet();
 		FittedHairPositions fittedHeadPos;
 
 		// Prune any dynamic backups for shapes no longer present on this actor before solving
@@ -3567,13 +4454,17 @@ namespace DynamicHelmetHair::HairSolver
 			std::uint32_t featheredVerts = 0;
 			std::uint32_t skullClampedVerts = 0;
 			std::uint32_t earOpeningVerts = 0;
+			std::uint32_t circletVerts = 0;
 			std::uint32_t maxPushIdx = 0;
 			float         maxPushDist = 0.0f;
-			std::vector<RE::NiPoint3> fittedHead(hideOutsideShell ? vertCount : 0u);
+			const bool                needFittedHead = hideOutsideShell || circletProfile.valid;
+			std::vector<RE::NiPoint3> fittedHead(needFittedHead ? vertCount : 0u);
+			std::vector<bool>         vertPushed(circletProfile.valid ? vertCount : 0u, false);
+			std::vector<bool>         vertCirclet(circletProfile.valid ? vertCount : 0u, false);
 
 			for (std::uint32_t i = 0; i < vertCount; ++i) {
 				const RE::NiPoint3 V = skinToHeadBone * originalPositions[i];
-				const auto         push = EvaluateVertexPush(
+				auto               push = EvaluateVertexPush(
 					V,
 					origin,
 					bvh,
@@ -3583,12 +4474,19 @@ namespace DynamicHelmetHair::HairSolver
 					activeMargin,
 					rimFeatherHeight,
 					rimSlopeFactor);
-				if (hideOutsideShell) {
+				if (circletProfile.valid) {
+					push = ApplyCircletFit(V, push, circletProfile, headBVH, bvh, activeMargin);
+				}
+				if (needFittedHead) {
 					fittedHead[i] = push.pushed ? push.newHeadPos : V;
 				}
 				if (push.pushed) {
 					solvedRaw[i] = headBoneToSkin * push.newHeadPos;
 					++pushedVerts;
+					if (circletProfile.valid) {
+						vertPushed[i] = true;
+						vertCirclet[i] = push.circlet;
+					}
 					if (push.feathered) {
 						++featheredVerts;
 					}
@@ -3598,9 +4496,39 @@ namespace DynamicHelmetHair::HairSolver
 					if (push.earOpening) {
 						++earOpeningVerts;
 					}
+					if (push.circlet) {
+						++circletVerts;
+					}
 					if (push.pushDist > maxPushDist) {
 						maxPushDist = push.pushDist;
 						maxPushIdx = i;
+					}
+				}
+			}
+
+			if (circletProfile.valid && vertCount > 0) {
+				const auto                shapeIndices = CollectShapeTriangleIndices(shape, vertCount);
+				const std::vector<bool>   allValid(vertCount, true);
+				const auto                straddle = ApplyCircletTriangleClearance(circletProfile, headBVH, bvh, activeMargin, shapeIndices, fittedHead, allValid);
+				if (straddle.adjustedCount > 0) {
+					for (std::uint32_t i = 0; i < vertCount; ++i) {
+						if (!straddle.adjusted[i]) {
+							continue;
+						}
+						solvedRaw[i] = headBoneToSkin * fittedHead[i];
+						if (!vertPushed[i]) {
+							vertPushed[i] = true;
+							++pushedVerts;
+						}
+						if (!vertCirclet[i]) {
+							vertCirclet[i] = true;
+							++circletVerts;
+						}
+						const float d = (fittedHead[i] - (skinToHeadBone * originalPositions[i])).Length();
+						if (d > maxPushDist) {
+							maxPushDist = d;
+							maxPushIdx = i;
+						}
 					}
 				}
 			}
@@ -3656,13 +4584,14 @@ namespace DynamicHelmetHair::HairSolver
 				}
 				if (debugLog) {
 					logs::info(
-						"  [HairSolver] '{}': pushed {}/{} verts (feathered={} skullClamped={} earOpening={}) | margin={:.2f} (smp={}) | maxPush={:.3f} | sentinelIdx={} | active={}",
+						"  [HairSolver] '{}': pushed {}/{} verts (feathered={} skullClamped={} earOpening={} circlet={}) | margin={:.2f} (smp={}) | maxPush={:.3f} | sentinelIdx={} | active={}",
 						shapeName,
 						pushedVerts,
 						vertCount,
 						featheredVerts,
 						skullClampedVerts,
 						earOpeningVerts,
+						circletVerts,
 						activeMargin,
 						isSmp,
 						maxPushDist,
@@ -3707,6 +4636,7 @@ namespace DynamicHelmetHair::HairSolver
 					std::uint32_t featheredVerts{ 0 };
 					std::uint32_t skullClampedVerts{ 0 };
 					std::uint32_t earOpeningVerts{ 0 };
+					std::uint32_t circletVerts{ 0 };
 					float         maxPushDist{ 0.0f };
 
 					// SMP hair under an open helmet: covered vertices are locked to the head bone (see
@@ -3718,7 +4648,10 @@ namespace DynamicHelmetHair::HairSolver
 					std::vector<VertexCover>  cover;
 					WeightLockCounts          lockCounts;
 
-					std::vector<RE::NiPoint3> fittedHeadPos;  // when hiding hair outside the shell
+					std::vector<RE::NiPoint3> fittedHeadPos;  // when hiding hair outside the shell or straddle-fitting circlets
+					std::vector<bool>         validHead;
+					std::vector<bool>         vertPushed;
+					std::vector<bool>         vertCirclet;
 				};
 
 				struct StaticHairChunk
@@ -3730,6 +4663,7 @@ namespace DynamicHelmetHair::HairSolver
 					std::uint32_t featheredVerts{ 0 };
 					std::uint32_t skullClampedVerts{ 0 };
 					std::uint32_t earOpeningVerts{ 0 };
+					std::uint32_t circletVerts{ 0 };
 					float         maxPushDist{ 0.0f };
 				};
 
@@ -3863,8 +4797,13 @@ namespace DynamicHelmetHair::HairSolver
 						job.isFloatPos = isFloatPos;
 						job.deformedBytes.resize(vbBytes);
 						std::memcpy(job.deformedBytes.data(), primaryTD->rawVertexData, vbBytes);
-						if (hideOutsideShell) {
+						if (hideOutsideShell || circletProfile.valid) {
 							job.fittedHeadPos.assign(vertCount, RE::NiPoint3());
+							job.validHead.assign(vertCount, false);
+						}
+						if (circletProfile.valid) {
+							job.vertPushed.assign(vertCount, false);
+							job.vertCirclet.assign(vertCount, false);
 						}
 
 						if (lockCoveredSmp && isSmp && headBoneIdx <= 0xFFu) {
@@ -3940,7 +4879,7 @@ namespace DynamicHelmetHair::HairSolver
 							job.restHeadPos[i] = V;
 							job.cover[i] = ClassifyHeadgearCover(V, origin, bvh, closedOpenings);
 						}
-						const auto push = EvaluateVertexPush(
+						auto push = EvaluateVertexPush(
 							V,
 							origin,
 							bvh,
@@ -3950,10 +4889,18 @@ namespace DynamicHelmetHair::HairSolver
 							job.activeMargin,
 							rimFeatherHeight,
 							rimSlopeFactor);
+						if (circletProfile.valid) {
+							push = ApplyCircletFit(V, push, circletProfile, headBVH, bvh, job.activeMargin);
+						}
 						if (!job.fittedHeadPos.empty()) {
 							job.fittedHeadPos[i] = push.pushed ? push.newHeadPos : V;
+							job.validHead[i] = true;
 						}
 						if (push.pushed) {
+							if (!job.vertPushed.empty()) {
+								job.vertPushed[i] = true;
+								job.vertCirclet[i] = push.circlet;
+							}
 							const RE::NiPoint3 vNewRaw = job.headBoneToSkin * push.newHeadPos;
 							if (job.isFloatPos) {
 								std::memcpy(vp + 0, &vNewRaw.x, sizeof(float));
@@ -3976,6 +4923,9 @@ namespace DynamicHelmetHair::HairSolver
 							}
 							if (push.earOpening) {
 								++chunk.earOpeningVerts;
+							}
+							if (push.circlet) {
+								++chunk.circletVerts;
 							}
 							chunk.maxPushDist = (std::max)(chunk.maxPushDist, push.pushDist);
 						}
@@ -4015,7 +4965,55 @@ namespace DynamicHelmetHair::HairSolver
 					job.featheredVerts += chunk.featheredVerts;
 					job.skullClampedVerts += chunk.skullClampedVerts;
 					job.earOpeningVerts += chunk.earOpeningVerts;
+					job.circletVerts += chunk.circletVerts;
 					job.maxPushDist = (std::max)(job.maxPushDist, chunk.maxPushDist);
+				}
+
+				if (circletProfile.valid) {
+					for (auto& job : jobs) {
+						if (job.fittedHeadPos.empty() || job.validHead.size() != job.vertCount) {
+							continue;
+						}
+						const auto shapeIndices = CollectShapeTriangleIndices(job.geom, job.vertCount);
+						const auto straddle = ApplyCircletTriangleClearance(
+							circletProfile,
+							headBVH,
+							bvh,
+							job.activeMargin,
+							shapeIndices,
+							job.fittedHeadPos,
+							job.validHead);
+						if (straddle.adjustedCount == 0) {
+							continue;
+						}
+						for (std::uint32_t i = 0; i < job.vertCount; ++i) {
+							if (!straddle.adjusted[i]) {
+								continue;
+							}
+							auto*              vp = job.deformedBytes.data() + static_cast<std::size_t>(i) * job.actualStride + job.posOff;
+							const RE::NiPoint3 vNewRaw = job.headBoneToSkin * job.fittedHeadPos[i];
+							if (job.isFloatPos) {
+								std::memcpy(vp + 0, &vNewRaw.x, sizeof(float));
+								std::memcpy(vp + 4, &vNewRaw.y, sizeof(float));
+								std::memcpy(vp + 8, &vNewRaw.z, sizeof(float));
+							} else {
+								const std::uint16_t hx = FloatToHalf(vNewRaw.x);
+								const std::uint16_t hy = FloatToHalf(vNewRaw.y);
+								const std::uint16_t hz = FloatToHalf(vNewRaw.z);
+								std::memcpy(vp + 0, &hx, sizeof(std::uint16_t));
+								std::memcpy(vp + 2, &hy, sizeof(std::uint16_t));
+								std::memcpy(vp + 4, &hz, sizeof(std::uint16_t));
+							}
+							if (!job.vertPushed.empty() && !job.vertPushed[i]) {
+								job.vertPushed[i] = true;
+								++job.pushedVerts;
+							}
+							if (!job.vertCirclet.empty() && !job.vertCirclet[i]) {
+								job.vertCirclet[i] = true;
+								++job.circletVerts;
+							}
+						}
+					}
 				}
 
 				// Phase 3 (Main Thread): Create D3D11 vertex buffers & swap pointers
@@ -4104,13 +5102,14 @@ namespace DynamicHelmetHair::HairSolver
 
 					if (debugLog) {
 						logs::info(
-							"  [HairSolver:Static] '{}': pushed {}/{} verts (feathered={} skullClamped={} earOpening={}) | margin={:.2f} (smp={}) | maxPush={:.3f} | locked={} eased={} (lock={}) | swapped {} partition(s) ({} bytes)",
+							"  [HairSolver:Static] '{}': pushed {}/{} verts (feathered={} skullClamped={} earOpening={} circlet={}) | margin={:.2f} (smp={}) | maxPush={:.3f} | locked={} eased={} (lock={}) | swapped {} partition(s) ({} bytes)",
 							job.shapeName,
 							job.pushedVerts,
 							job.vertCount,
 							job.featheredVerts,
 							job.skullClampedVerts,
 							job.earOpeningVerts,
+							job.circletVerts,
 							job.activeMargin,
 							job.isSmp,
 							job.maxPushDist,
@@ -4148,7 +5147,7 @@ namespace DynamicHelmetHair::HairSolver
 				// Static SMP hair was locked in the static solve above.
 				ApplyCoveredSmpHairLock(actorID, a_dynamicHairShapes, origin, bvh, closedOpenings, smpLockBlendDist, debugLog);
 			}
-			const bool cullDeepCoveredSmp = Settings::IsCullCoveredSmpHair();
+			const bool cullDeepCoveredSmp = hasHelmet && Settings::IsCullCoveredSmpHair();
 			if (hideOutsideShell || cullDeepCoveredSmp) {
 				// hideOutsideShell keeps hair under the helmet drawn (it shows through gaps in the helmet) and hides
 				// only what still reaches outside the shell after the push. The deep-cover cull hides all covered SMP
