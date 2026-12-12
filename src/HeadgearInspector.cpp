@@ -225,6 +225,67 @@ namespace DynamicHelmetHair
 			a_track.hoodCulledAccessories.clear();
 		}
 
+		void CollectSceneObjects(RE::NiAVObject* a_object, std::unordered_set<const RE::NiAVObject*>& a_out, std::uint32_t a_depth = 0)
+		{
+			if (!a_object || a_depth > 128 || !a_out.insert(a_object).second) {
+				return;
+			}
+			if (auto* node = a_object->AsNode()) {
+				for (const auto& child : node->GetChildren()) {
+					CollectSceneObjects(child.get(), a_out, a_depth + 1);
+				}
+			}
+		}
+
+		// Drops the records of hair objects that are no longer part of the actor's 3D. Other mods can rebuild an actor's
+		// 3D every few seconds while the helmet stays on; each rebuild brings new hair objects, and the records of the old
+		// ones (with their references) piled up until the helmet came off, keeping every old hair mesh and its GPU buffers
+		// alive. Call with the hair geometries found in the current 3D.
+		std::size_t PruneDetachedHairRecords(
+			ActorTrackState&                    a_track,
+			RE::Actor*                          a_actor,
+			const std::vector<RE::BSGeometry*>& a_currentHairGeoms)
+		{
+			if (!a_actor || a_currentHairGeoms.empty() ||
+			    (a_track.unculledNodesByUs.empty() && a_track.dismemberBackups.empty() && a_track.hoodCulledAccessories.empty())) {
+				return 0;
+			}
+
+			// Usually every record is one of the current hair geometries or a parent of one (see UnhideHairGeometry).
+			std::unordered_set<const RE::NiAVObject*> current;
+			for (auto* geom : a_currentHairGeoms) {
+				int depth = 0;
+				for (const RE::NiAVObject* obj = geom; obj && depth < 6; obj = obj->parent, ++depth) {
+					current.insert(obj);
+				}
+			}
+			const bool allCurrent =
+				std::ranges::all_of(a_track.unculledNodesByUs, [&](const auto& a_ptr) { return current.contains(a_ptr.get()); }) &&
+				std::ranges::all_of(a_track.dismemberBackups, [&](const auto& a_rec) { return current.contains(a_rec.geom.get()); }) &&
+				std::ranges::all_of(a_track.hoodCulledAccessories, [&](const auto& a_ptr) { return current.contains(a_ptr.get()); });
+			if (allCurrent) {
+				return 0;
+			}
+
+			// Otherwise keep whatever is still attached anywhere in the actor's 3D; only the rest is gone for good.
+			std::unordered_set<const RE::NiAVObject*> attached;
+			auto* root3P = a_actor->Get3D(false);
+			auto* root1P = a_actor->Get3D(true);
+			CollectSceneObjects(root3P, attached);
+			if (root1P != root3P) {
+				CollectSceneObjects(root1P, attached);
+			}
+			if (attached.empty()) {
+				return 0;
+			}
+
+			std::size_t pruned = 0;
+			pruned += std::erase_if(a_track.unculledNodesByUs, [&](const auto& a_ptr) { return !attached.contains(a_ptr.get()); });
+			pruned += std::erase_if(a_track.dismemberBackups, [&](const auto& a_rec) { return !attached.contains(a_rec.geom.get()); });
+			pruned += std::erase_if(a_track.hoodCulledAccessories, [&](const auto& a_ptr) { return !attached.contains(a_ptr.get()); });
+			return pruned;
+		}
+
 		bool ShouldKeepCulledAsHoodAccessory(RE::BSGeometry* a_geom, bool a_inHoodMode)
 		{
 			return a_inHoodMode && a_geom && !HairSolver::HasHeadBone(a_geom);
@@ -1428,9 +1489,11 @@ namespace DynamicHelmetHair
 
 			std::uint32_t dismemberCount = 0;
 			std::uint32_t unculledCount = 0;
+			std::size_t   prunedRecords = 0;
 			{
 				std::scoped_lock lock(g_trackerMutex);
 				auto&            track = g_actorTrackers[actorID];
+				prunedRecords = PruneDetachedHairRecords(track, a_actor, discovery.allGeoms);
 				for (auto* geom : discovery.allGeoms) {
 					if (ShouldKeepCulledAsHoodAccessory(geom, preHoodCullMode)) {
 						continue;
@@ -1448,6 +1511,13 @@ namespace DynamicHelmetHair
 				}
 			}
 
+			if (prunedRecords > 0 && Settings::IsDebugLogging()) {
+				logs::info(
+					"  [SyncUnhide:{}] Actor 0x{:08X}: released {} record(s) of hair objects no longer in its 3D",
+					a_source,
+					actorID,
+					prunedRecords);
+			}
 			if ((dismemberCount > 0 || unculledCount > 0) && Settings::IsDebugLogging()) {
 				logs::info(
 					"  [SyncUnhide:{}] Actor 0x{:08X}: Re-enabled dismember={} un-culled={} hair shape(s) synchronously",
@@ -2531,6 +2601,7 @@ namespace DynamicHelmetHair
 		{
 			std::scoped_lock lock(g_trackerMutex);
 			auto&            track = g_actorTrackers[a_actor->GetFormID()];
+			PruneDetachedHairRecords(track, a_actor, discovery.allGeoms);
 			for (auto* geom : discovery.allGeoms) {
 				if (ShouldKeepCulledAsHoodAccessory(geom, preHoodCullMode)) {
 					continue;
@@ -2698,9 +2769,11 @@ namespace DynamicHelmetHair
 		std::uint32_t unculledCount = 0;
 		std::uint32_t culledAccessories = 0;
 		RE::FormID    previousHeadgearID = 0;  // headgear the current hair fit (if any) was built for
+		std::size_t   prunedRecords = 0;
 		{
 			std::scoped_lock lock(g_trackerMutex);
 			auto&            track = g_actorTrackers[actorID];
+			prunedRecords = PruneDetachedHairRecords(track, a_actor, discovery.allGeoms);
 			previousHeadgearID = track.activeHeadgearFormID;
 			track.activeHeadgearFormID = fitGear->GetFormID();
 			track.activeCircletFormID = (state.circlet && state.circlet != fitGear) ? state.circlet->GetFormID() : 0;
@@ -2740,6 +2813,12 @@ namespace DynamicHelmetHair
 			track.openHeadgearActive = !track.trackedHairGeoms.empty();
 		}
 
+		if (prunedRecords > 0 && Settings::IsDebugLogging()) {
+			logs::info(
+				"  [Milestone1] Actor 0x{:08X} released {} record(s) of hair objects no longer in its 3D",
+				actorID,
+				prunedRecords);
+		}
 		if ((dismemberCount > 0 || unculledCount > 0 || culledAccessories > 0) && Settings::IsDebugLogging()) {
 			logs::info(
 				"  [Milestone1] Actor 0x{:08X} Unhid hair: dismember={} unculled={} culledAccessories={} (total geoms={})",

@@ -123,13 +123,15 @@ namespace DynamicHelmetHair::HairSolver
 			std::uint64_t _h{ kFitCacheVersion * 0x9E3779B97F4A7C15ULL };
 		};
 
-		// Small least-recently-used map from a content hash to an immutable result.
+		// Small least-recently-used map from a content hash to an immutable result. Holds at most a_maxEntries results
+		// and, when a byte limit is given, at most that many bytes as reported to Insert (the newest is always kept).
 		template <class T>
 		class FitMemo
 		{
 		public:
-			explicit FitMemo(std::size_t a_maxEntries) :
-				_maxEntries(a_maxEntries)
+			explicit FitMemo(std::size_t a_maxEntries, std::size_t a_maxBytes = (std::numeric_limits<std::size_t>::max)()) :
+				_maxEntries(a_maxEntries),
+				_maxBytes(a_maxBytes)
 			{}
 
 			[[nodiscard]] std::shared_ptr<const T> Find(std::uint64_t a_key)
@@ -143,19 +145,24 @@ namespace DynamicHelmetHair::HairSolver
 				return it->second.value;
 			}
 
-			std::shared_ptr<const T> Insert(std::uint64_t a_key, T a_value)
+			std::shared_ptr<const T> Insert(std::uint64_t a_key, T a_value, std::size_t a_bytes = 0)
 			{
 				auto             value = std::make_shared<const T>(std::move(a_value));
 				std::scoped_lock lock(_mutex);
 				if (auto it = _entries.find(a_key); it != _entries.end()) {
+					_bytes = _bytes - it->second.bytes + a_bytes;
 					it->second.value = value;
+					it->second.bytes = a_bytes;
 					_order.splice(_order.begin(), _order, it->second.orderIt);
-					return value;
+				} else {
+					_order.push_front(a_key);
+					_entries.emplace(a_key, Entry{ value, _order.begin(), a_bytes });
+					_bytes += a_bytes;
 				}
-				_order.push_front(a_key);
-				_entries.emplace(a_key, Entry{ value, _order.begin() });
-				while (_entries.size() > _maxEntries && _order.size() > 1) {
-					_entries.erase(_order.back());
+				while ((_entries.size() > _maxEntries || _bytes > _maxBytes) && _order.size() > 1) {
+					const auto oldest = _entries.find(_order.back());
+					_bytes -= oldest->second.bytes;
+					_entries.erase(oldest);
 					_order.pop_back();
 				}
 				return value;
@@ -166,6 +173,7 @@ namespace DynamicHelmetHair::HairSolver
 				std::scoped_lock lock(_mutex);
 				_entries.clear();
 				_order.clear();
+				_bytes = 0;
 			}
 
 		private:
@@ -173,10 +181,13 @@ namespace DynamicHelmetHair::HairSolver
 			{
 				std::shared_ptr<const T>           value;
 				std::list<std::uint64_t>::iterator orderIt;
+				std::size_t                        bytes{ 0 };
 			};
 
 			std::mutex                                  _mutex;
 			std::size_t                                 _maxEntries;
+			std::size_t                                 _maxBytes;
+			std::size_t                                 _bytes{ 0 };
 			std::list<std::uint64_t>                    _order;  // most recently used first
 			std::unordered_map<std::uint64_t, Entry>    _entries;
 		};
@@ -429,6 +440,7 @@ namespace DynamicHelmetHair::HairSolver
 				_nodes.reserve(_tris.size() * 2);
 				_nodes.emplace_back();
 				BuildRecursive(0, 0, static_cast<std::uint32_t>(_tris.size()));
+				_nodes.shrink_to_fit();  // built trees are kept in g_helmetBVHMemo / g_headBVHMemo
 			}
 
 			[[nodiscard]] bool Empty() const noexcept { return _nodes.empty(); }
@@ -626,6 +638,27 @@ namespace DynamicHelmetHair::HairSolver
 			std::vector<BVHNode>  _nodes;
 		};
 
+		// Built helmet and head trees, keyed by the content hash of their triangles like the fit stages (see FitHasher).
+		// Rebuilding the same trees was most of what a fully cached solve still cost.
+		FitMemo<HelmetBVH> g_helmetBVHMemo(16);
+		FitMemo<HelmetBVH> g_headBVHMemo(16);
+
+		std::shared_ptr<const HelmetBVH> FindOrBuildBVH(
+			FitMemo<HelmetBVH>&     a_memo,
+			std::uint64_t           a_key,
+			std::vector<Triangle>&& a_tris,
+			FitCacheStats&          a_cacheStats)
+		{
+			auto bvh = a_memo.Find(a_key);
+			a_cacheStats.Count(bvh != nullptr);
+			if (!bvh) {
+				HelmetBVH built;
+				built.Build(std::move(a_tris));
+				bvh = a_memo.Insert(a_key, std::move(built));
+			}
+			return bvh;
+		}
+
 		struct HairBackup
 		{
 			std::string                            shapeName;
@@ -701,6 +734,9 @@ namespace DynamicHelmetHair::HairSolver
 			std::vector<StaticHairVBBackup>                             staticBackups;
 			std::vector<HairIBBackup>                                   ibBackups;
 			bool                                                        hasActiveDynamicDeformation{ false };
+			// Key of everything the applied open-helmet fit was solved from (see ApplyAntiClipping), or 0 when there is
+			// none or it was not fully applied. A new solve with the same key and the fit still in place is skipped.
+			std::uint64_t appliedFitInputs{ 0 };
 		};
 
 		std::shared_mutex                                               g_cacheMutex;
@@ -829,6 +865,58 @@ namespace DynamicHelmetHair::HairSolver
 				entry.shapeRef.reset();
 			}
 			a_state.ibBackups.clear();
+		}
+
+		// True while the fit recorded in a_state is still on this hair: each dynamic shape keeps the data block the fit
+		// was written to (the sentinel rewrites it if the engine overwrites it), and every vertex and index buffer the
+		// fit swapped in is still in its slot on the same skin partition.
+		bool IsAppliedFitIntactLocked(
+			const ActorSolverState&                    a_state,
+			const std::vector<RE::BSDynamicTriShape*>& a_dynamicHairShapes)
+		{
+			for (auto* shape : a_dynamicHairShapes) {
+				if (!shape || IsCollisionProxyGeometry(shape)) {
+					continue;
+				}
+				const auto it = a_state.dynamicBackups.find(shape);
+				if (it == a_state.dynamicBackups.end() ||
+				    it->second.shapeRef.get() != shape ||
+				    it->second.dynamicDataPtr != shape->GetDynamicTrishapeRuntimeData().dynamicData ||
+				    it->second.vertexCount != shape->GetTrishapeRuntimeData().vertexCount) {
+					return false;
+				}
+			}
+
+			const auto onSamePartition = [](const RE::BSGeometry* a_geom, const RE::NiSkinPartition* a_partition) {
+				if (!a_partition) {
+					return true;  // the buffers are the geometry's rendererData, checked by IsTriShapeStillOwned
+				}
+				const auto* skinInst = a_geom->GetGeometryRuntimeData().skinInstance.get();
+				return skinInst && skinInst->skinPartition.get() == a_partition;
+			};
+			for (const auto& entry : a_state.staticBackups) {
+				const auto* geom = entry.shapeRef.get();
+				if (!geom || !entry.deformedVB || !onSamePartition(geom, entry.partitionRef.get())) {
+					return false;
+				}
+				for (const auto* td : entry.patchedTriShapes) {
+					if (!IsTriShapeStillOwned(td, entry.partitionRef.get(), geom) || td->vertexBuffer != entry.deformedVB) {
+						return false;
+					}
+				}
+			}
+			for (const auto& entry : a_state.ibBackups) {
+				if (!entry.swapped) {
+					continue;
+				}
+				const auto* geom = entry.shapeRef.get();
+				if (!geom || !entry.culledIB || !onSamePartition(geom, entry.partitionRef.get()) ||
+				    !IsTriShapeStillOwned(entry.triShape, entry.partitionRef.get(), geom) ||
+				    entry.triShape->indexBuffer != entry.culledIB) {
+					return false;
+				}
+			}
+			return true;
 		}
 
 		bool IsAttachedUnderNode(const RE::NiNode* a_root, const RE::NiAVObject* a_target, int a_depth = 0) noexcept
@@ -1215,14 +1303,37 @@ namespace DynamicHelmetHair::HairSolver
 			return it != a_haystack.end();
 		}
 
-		RE::NiPoint3 BuildHeadContextInHeadSpace(
-			RE::Actor*           a_actor,
-			RE::BSFaceGenNiNode* a_faceNode,
-			const AABB&          a_helmetAABB,
-			HelmetBVH&           a_outHeadBVH,
-			std::size_t&         a_outHeadTriCount,
-			AABB*                a_outHeadAABB = nullptr)
+		// FaceGen's un-animated base shape of a head part (its "FOD" extra data), or null when it has none. The live
+		// dynamicData is this base plus the current expression, phoneme and blink morphs, which mods such as Conditional
+		// Expressions Extended or Expressive Facial Animation keep changing.
+		const RE::NiPoint3* FindFaceGenBasePositions(RE::BSDynamicTriShape* a_shape, std::uint32_t a_vertCount)
 		{
+			if (!a_shape) {
+				return nullptr;
+			}
+			const RE::BSFixedString key("FOD");
+			auto*                   base = netimmerse_cast<RE::BSFaceGenBaseMorphExtraData*>(a_shape->GetExtraData(key));
+			if (!base || !base->vertexData || base->modelVertexCount < a_vertCount) {
+				return nullptr;
+			}
+			return base->vertexData;
+		}
+
+		// a_outHeadBVH is never null (an empty tree when no head mesh is found). a_outHeadHash covers the head triangles
+		// the tree was built from, for the solve's scene key.
+		RE::NiPoint3 BuildHeadContextInHeadSpace(
+			RE::Actor*                        a_actor,
+			RE::BSFaceGenNiNode*              a_faceNode,
+			const AABB&                       a_helmetAABB,
+			std::shared_ptr<const HelmetBVH>& a_outHeadBVH,
+			std::uint64_t&                    a_outHeadHash,
+			FitCacheStats&                    a_cacheStats,
+			std::size_t&                      a_outHeadTriCount,
+			AABB*                             a_outHeadAABB = nullptr)
+		{
+			static const auto kEmptyBVH = std::make_shared<const HelmetBVH>();
+			a_outHeadBVH = kEmptyBVH;
+			a_outHeadHash = 0;
 			a_outHeadTriCount = 0;
 			RE::BSDynamicTriShape* headShape = nullptr;
 
@@ -1262,6 +1373,8 @@ namespace DynamicHelmetHair::HairSolver
 					AABB                      headAABB;
 					std::vector<RE::NiPoint3> headVerts;
 					std::vector<bool>         validVert;
+					const char*               headSource = "live mesh (no FaceGen base)";
+					std::uint32_t             baseMatched = 0;
 
 					{
 						RE::BSSpinLockGuard locker(dynData.lock);
@@ -1270,10 +1383,32 @@ namespace DynamicHelmetHair::HairSolver
 							headVerts.resize(vertCount);
 							validVert.resize(vertCount, false);
 							const auto* floats = static_cast<const float*>(dynData.dynamicData);
+
+							// Fit against the neutral face, so the fit (and its cache key) no longer depends on the
+							// expression the character pulls at that moment. Expressions never move the scalp, the back
+							// of the head or the neck, so most of the base must equal the live mesh exactly; if it does
+							// not, the base is not what this assumes and the live mesh is used as before.
+							const RE::NiPoint3* base = FindFaceGenBasePositions(headShape, vertCount);
+							if (base) {
+								constexpr float kSameVertexSq = 0.01f * 0.01f;
+								for (std::uint16_t i = 0; i < vertCount; ++i) {
+									const float dx = base[i].x - floats[i * 4 + 0];
+									const float dy = base[i].y - floats[i * 4 + 1];
+									const float dz = base[i].z - floats[i * 4 + 2];
+									baseMatched += (dx * dx + dy * dy + dz * dz) <= kSameVertexSq;
+								}
+								if (baseMatched * 5u >= vertCount) {
+									headSource = "FaceGen base";
+								} else {
+									headSource = "live mesh (FaceGen base does not match it)";
+									base = nullptr;
+								}
+							}
+
 							for (std::uint16_t i = 0; i < vertCount; ++i) {
-								const float x = floats[i * 4 + 0];
-								const float y = floats[i * 4 + 1];
-								const float z = floats[i * 4 + 2];
+								const float x = base ? base[i].x : floats[i * 4 + 0];
+								const float y = base ? base[i].y : floats[i * 4 + 1];
+								const float z = base ? base[i].z : floats[i * 4 + 2];
 								if (std::isfinite(x) && std::isfinite(y) && std::isfinite(z)) {
 									const RE::NiPoint3 pHead = skinToHeadBone * RE::NiPoint3(x, y, z);
 									headVerts[i] = pHead;
@@ -1382,7 +1517,8 @@ namespace DynamicHelmetHair::HairSolver
 						}
 
 						a_outHeadTriCount = headTris.size();
-						a_outHeadBVH.Build(std::move(headTris));
+						a_outHeadHash = FitHasher().Vector(headTris).Finish();
+						a_outHeadBVH = FindOrBuildBVH(g_headBVHMemo, a_outHeadHash, std::move(headTris), a_cacheStats);
 					}
 
 					if (headAABB.IsValid()) {
@@ -1395,12 +1531,15 @@ namespace DynamicHelmetHair::HairSolver
 							headAABB.min.z + 0.55f * (headAABB.max.z - headAABB.min.z));
 						if (Settings::IsDebugLogging()) {
 							logs::info(
-								"  [HairSolver] Skull origin O=({:.3f}, {:.3f}, {:.3f}) from '{}' headTris={} headBoneSpaceAABB min=({:.2f}, {:.2f}, {:.2f}) max=({:.2f}, {:.2f}, {:.2f})",
+								"  [HairSolver] Skull origin O=({:.3f}, {:.3f}, {:.3f}) from '{}' headTris={} headBoneSpaceAABB min=({:.2f}, {:.2f}, {:.2f}) max=({:.2f}, {:.2f}, {:.2f}) | head from {} (base equals live on {}/{} verts)",
 								origin.x, origin.y, origin.z,
 								SafeStr(headShape->name.c_str()),
 								a_outHeadTriCount,
 								headAABB.min.x, headAABB.min.y, headAABB.min.z,
-								headAABB.max.x, headAABB.max.y, headAABB.max.z);
+								headAABB.max.x, headAABB.max.y, headAABB.max.z,
+								headSource,
+								baseMatched,
+								vertCount);
 						}
 						return origin;
 					}
@@ -3194,12 +3333,18 @@ namespace DynamicHelmetHair::HairSolver
 			std::uint32_t             deepVerts{ 0 };
 		};
 
-		FitMemo<SceneFitResult>            g_sceneFitMemo(8);
-		FitMemo<DynamicPushResult>         g_dynamicPushMemo(24);
-		FitMemo<StaticPushResult>          g_staticPushMemo(8);
-		FitMemo<SmpLockResult>             g_smpLockMemo(24);
-		FitMemo<CoverCullResult>           g_coverCullMemo(24);
-		FitMemo<std::vector<std::uint8_t>> g_triOutsideMemo(48);
+		// Every stage but the scene stores one result per hair piece (the last one per index buffer), and one hairstyle
+		// can have 8 or more distinct pieces. The limits must hold several helmets or actors, or switching between
+		// them evicts results that are needed again soon and the pieces are solved anew. The two that keep whole vertex
+		// arrays are limited by size as well, for very dense hair.
+		constexpr std::size_t kMiB = 1024 * 1024;
+
+		FitMemo<SceneFitResult>            g_sceneFitMemo(16);
+		FitMemo<DynamicPushResult>         g_dynamicPushMemo(96, 32 * kMiB);
+		FitMemo<StaticPushResult>          g_staticPushMemo(64, 64 * kMiB);
+		FitMemo<SmpLockResult>             g_smpLockMemo(96);
+		FitMemo<CoverCullResult>           g_coverCullMemo(96);
+		FitMemo<std::vector<std::uint8_t>> g_triOutsideMemo(192);
 
 		void ClearFitMemos()
 		{
@@ -3209,6 +3354,8 @@ namespace DynamicHelmetHair::HairSolver
 			g_smpLockMemo.Clear();
 			g_coverCullMemo.Clear();
 			g_triOutsideMemo.Clear();
+			g_helmetBVHMemo.Clear();
+			g_headBVHMemo.Clear();
 		}
 
 		// Open helmets only. The solver's push fits SMP hair in its rest pose, but physics bones then carry it far past
@@ -3216,8 +3363,8 @@ namespace DynamicHelmetHair::HairSolver
 		// SMP hair shape, this swaps in a copy of its vertex buffer in which covered vertices follow the head bone
 		// only. Restored with the other VB swaps by RestoreActorStaticHairLocked. Static SMP hair is locked inside the
 		// static solve, which already swaps its vertex buffer. Hair in a closed ear opening (a_closedOpenings) is locked
-		// as well.
-		void ApplyCoveredSmpHairLock(
+		// as well. Returns false when a locked buffer could not be swapped in.
+		bool ApplyCoveredSmpHairLock(
 			RE::FormID                                 a_actorID,
 			const std::vector<RE::BSDynamicTriShape*>& a_dynamicHairShapes,
 			const RE::NiPoint3&                        a_origin,
@@ -3229,13 +3376,14 @@ namespace DynamicHelmetHair::HairSolver
 			bool                                       a_debugLog)
 		{
 			if (a_helmetBVH.Empty()) {
-				return;
+				return true;
 			}
 			auto* device = RE::BSGraphics::Renderer::GetDevice();
 			if (!device) {
 				logs::warn("  [HairSolver:SmpLock] Renderer::GetDevice() returned null — skipping");
-				return;
+				return false;
 			}
+			bool complete = true;
 
 			for (auto* shape : a_dynamicHairShapes) {
 				if (!shape || IsCollisionProxyGeometry(shape) || !HasSmpPhysicsBones(shape)) {
@@ -3300,6 +3448,7 @@ namespace DynamicHelmetHair::HairSolver
 				const auto* skinData = skinInst ? skinInst->skinData.get() : nullptr;
 				const auto* skinPart = skinInst ? skinInst->skinPartition.get() : nullptr;
 				if (!skinData || !skinPart || !skinPart->partitions.data() || skinPart->numPartitions == 0) {
+					complete = false;
 					continue;
 				}
 				const std::uint32_t vertCount = skinPart->vertexCount;
@@ -3340,6 +3489,9 @@ namespace DynamicHelmetHair::HairSolver
 					}
 				}
 
+				if (vbGroups.empty()) {
+					complete = false;  // no partition has its vertex buffer yet
+				}
 				WeightLockCounts counts;
 				std::uint32_t    swappedVBs = 0;
 				for (auto& [origVB, triShapes] : vbGroups) {
@@ -3350,6 +3502,7 @@ namespace DynamicHelmetHair::HairSolver
 						if (a_debugLog) {
 							logs::info("  [HairSolver:SmpLock] '{}' skipped a VB: no rawVertexData", shapeName);
 						}
+						complete = false;
 						continue;
 					}
 					auto* srcTD = *srcIt;
@@ -3407,6 +3560,7 @@ namespace DynamicHelmetHair::HairSolver
 							shapeName,
 							static_cast<std::uint32_t>(hr),
 							vbBytes);
+						complete = false;
 						continue;
 					}
 
@@ -3453,13 +3607,15 @@ namespace DynamicHelmetHair::HairSolver
 						swappedVBs);
 				}
 			}
+			return complete;
 		}
 
 		// Builds a culled copy of each hair TriShape's index buffer and swaps it in (restored by RestoreActorIBsLocked).
 		// kHoodCut culls a triangle when any vertex is past the hood cut planes. kOpenHelmet culls a triangle when its
 		// fitted hair reaches outside the helmet shell (hideOutsideShell), or, for SMP hair with cullDeepCoveredSmp,
-		// when all three vertices are deeply covered, so triangles crossing the helmet rim stay drawn.
-		void ApplyHairIndexBufferTrim(
+		// when all three vertices are deeply covered, so triangles crossing the helmet rim stay drawn. Returns false when
+		// a culled buffer could not be swapped in.
+		bool ApplyHairIndexBufferTrim(
 			RE::FormID                                 a_actorID,
 			const std::vector<RE::BSDynamicTriShape*>& a_dynamicHairShapes,
 			const std::vector<RE::BSGeometry*>&        a_staticHairGeoms,
@@ -3469,14 +3625,15 @@ namespace DynamicHelmetHair::HairSolver
 			const bool  coveredMode = a_params.mode == HairTrimMode::kOpenHelmet;
 			const char* tag = coveredMode ? "[HairSolver:CoverCull]" : "[HairSolver:HoodTrim]";
 			if (coveredMode && (!a_params.helmetBVH || a_params.helmetBVH->Empty())) {
-				return;
+				return true;
 			}
 
 			auto* device = RE::BSGraphics::Renderer::GetDevice();
 			if (!device) {
 				logs::warn("  {} Renderer::GetDevice() returned null — skipping IB trim", tag);
-				return;
+				return false;
 			}
+			bool complete = true;
 
 			const RE::NiPoint3& origin = a_params.origin;
 			const float         cutBottomZ = origin.z + Settings::GetHoodCutBottomOffsetZ();
@@ -3553,6 +3710,7 @@ namespace DynamicHelmetHair::HairSolver
 				}
 
 				if (targets.empty()) {
+					complete = false;  // no index buffer yet
 					continue;
 				}
 
@@ -3641,6 +3799,7 @@ namespace DynamicHelmetHair::HairSolver
 				}
 
 				if (headPos.empty()) {
+					complete = false;  // no readable vertex data yet
 					continue;
 				}
 
@@ -3843,6 +4002,7 @@ namespace DynamicHelmetHair::HairSolver
 							shapeName,
 							static_cast<std::uint32_t>(hr),
 							ibBytes);
+						complete = false;
 						continue;
 					}
 
@@ -3928,6 +4088,7 @@ namespace DynamicHelmetHair::HairSolver
 						cutFarBackY);
 				}
 			}
+			return complete;
 		}
 
 		HairBackup* EnsureBackupLocked(
@@ -4231,6 +4392,7 @@ namespace DynamicHelmetHair::HairSolver
 			}
 
 			auto& actorState = actorIt->second;
+			actorState.appliedFitInputs = 0;
 			RestoreActorStaticHairLocked(a_actorID, actorState, staticLogs);
 			RestoreActorIBsLocked(a_actorID, actorState, ibLogs);
 
@@ -4510,19 +4672,6 @@ namespace DynamicHelmetHair::HairSolver
 		const float circletFeatherHeight = Settings::GetCircletFeatherHeight();
 		FitCacheStats cacheStats;
 
-		{
-			std::vector<std::pair<std::string, std::size_t>> prevStaticLogs;
-			std::vector<std::string>                         prevIBLogs;
-			{
-				std::scoped_lock lock(g_cacheMutex);
-				auto&            actorState = g_actorStates[actorID];
-				actorState.faceNode = a_faceNode;
-				RestoreActorStaticHairLocked(actorID, actorState, prevStaticLogs);
-				RestoreActorIBsLocked(actorID, actorState, prevIBLogs);
-				RefreshActiveFaceNodeIndexLocked();
-			}
-		}
-
 		const auto totalHelmetTris = helmetTris.size();
 		if (debugLog && hasHelmet) {
 			logs::info(
@@ -4540,14 +4689,16 @@ namespace DynamicHelmetHair::HairSolver
 
 		static_assert(sizeof(Triangle) == 18 * sizeof(float), "Triangle is hashed as raw bytes and must have no padding");
 		const std::uint64_t helmetHash = FitHasher().Vector(helmetTris).Finish();
+		const auto          helmetBVH = FindOrBuildBVH(g_helmetBVHMemo, helmetHash, std::move(helmetTris), cacheStats);
+		const HelmetBVH&    bvh = *helmetBVH;
 
-		HelmetBVH bvh;
-		bvh.Build(std::move(helmetTris));
-
-		HelmetBVH           headBVH;
-		std::size_t         headTriCount = 0;
-		AABB                headAABB;
-		const RE::NiPoint3  origin = BuildHeadContextInHeadSpace(a_actor, a_faceNode, hasHelmet ? helmetAABB : circletAABB, headBVH, headTriCount, &headAABB);
+		std::shared_ptr<const HelmetBVH> headBVHRef;
+		std::uint64_t                    headHash = 0;
+		std::size_t                      headTriCount = 0;
+		AABB                             headAABB;
+		const RE::NiPoint3               origin = BuildHeadContextInHeadSpace(
+			a_actor, a_faceNode, hasHelmet ? helmetAABB : circletAABB, headBVHRef, headHash, cacheStats, headTriCount, &headAABB);
+		const HelmetBVH& headBVH = *headBVHRef;
 
 		RE::NiPoint3 circletOrigin = origin;
 		if (headAABB.IsValid()) {
@@ -4567,7 +4718,7 @@ namespace DynamicHelmetHair::HairSolver
 		const std::uint64_t sceneKey = FitHasher()
 		                                   .Value(helmetHash)
 		                                   .Vector(circletTris)
-		                                   .Vector(headBVH.Triangles())
+		                                   .Value(headHash)
 		                                   .Value(helmetAABB)
 		                                   .Value(circletAABB)
 		                                   .Value(headAABB)
@@ -4590,6 +4741,62 @@ namespace DynamicHelmetHair::HairSolver
 		                                   .Value(closeEarOpenings)
 		                                   .Value(hideOutsideShell)
 		                                   .Finish();
+
+		// The scene key plus the hair objects and buffers the fit goes onto. A rebuild of an actor's 3D usually brings
+		// two refreshes (the helmet 3D change, then the 3D update event), and the second one re-fitted the very same
+		// objects. Skip a solve when the open-helmet fit from the last one is still fully in place.
+		FitHasher fitInputsHasher;
+		fitInputsHasher.Value(sceneKey).Value(reinterpret_cast<std::uintptr_t>(a_faceNode));
+		for (auto* shape : a_dynamicHairShapes) {
+			fitInputsHasher.Value(reinterpret_cast<std::uintptr_t>(shape));
+			if (shape) {
+				fitInputsHasher.Value(reinterpret_cast<std::uintptr_t>(shape->GetDynamicTrishapeRuntimeData().dynamicData))
+					.Value(shape->GetTrishapeRuntimeData().vertexCount);
+			}
+		}
+		for (auto* geom : a_staticHairGeoms) {
+			fitInputsHasher.Value(reinterpret_cast<std::uintptr_t>(geom));
+			if (geom) {
+				const auto& geomData = geom->GetGeometryRuntimeData();
+				const auto* skinInst = geomData.skinInstance.get();
+				fitInputsHasher.Value(reinterpret_cast<std::uintptr_t>(skinInst ? skinInst->skinPartition.get() : nullptr))
+					.Value(reinterpret_cast<std::uintptr_t>(geomData.rendererData));
+			}
+		}
+		const std::uint64_t fitInputs = fitInputsHasher.Finish();
+
+		if (!activeHoodMode) {
+			bool fitInPlace = false;
+			{
+				std::scoped_lock lock(g_cacheMutex);
+				if (auto it = g_actorStates.find(actorID); it != g_actorStates.end()) {
+					fitInPlace = it->second.appliedFitInputs == fitInputs && IsAppliedFitIntactLocked(it->second, a_dynamicHairShapes);
+				}
+			}
+			if (fitInPlace) {
+				if (debugLog) {
+					logs::info(
+						"  [HairSolver] Same helmet, head, hair objects and settings as the fit already on the hair, which is still in place — skipped re-solve ({:.2f} ms)",
+						std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - startTime).count());
+				}
+				return SolveOutcome::kAppliedOpenHelmet;
+			}
+		}
+
+		{
+			std::vector<std::pair<std::string, std::size_t>> prevStaticLogs;
+			std::vector<std::string>                         prevIBLogs;
+			{
+				std::scoped_lock lock(g_cacheMutex);
+				auto&            actorState = g_actorStates[actorID];
+				actorState.faceNode = a_faceNode;
+				actorState.appliedFitInputs = 0;
+				RestoreActorStaticHairLocked(actorID, actorState, prevStaticLogs);
+				RestoreActorIBsLocked(actorID, actorState, prevIBLogs);
+				RefreshActiveFaceNodeIndexLocked();
+			}
+		}
+		bool fitComplete = true;  // false when some hair was left unfitted for a reason a later solve might not hit
 
 		CircletProfile      circletProfile;
 		AzimuthalRimProfile rimProfile;
@@ -4749,6 +4956,7 @@ namespace DynamicHelmetHair::HairSolver
 					logs::warn(
 						"  [HairSolver] Failed to capture original vertices for '{}'",
 						SafeStr(shape->name.c_str()));
+					fitComplete = false;
 					continue;
 				}
 				shapeName = backup->shapeName;
@@ -4772,6 +4980,7 @@ namespace DynamicHelmetHair::HairSolver
 						"  [HairSolver] Hair '{}' has no 'NPC Head [Head]' bone — skipping",
 						shapeName);
 				}
+				fitComplete = false;
 				continue;
 			}
 
@@ -4874,7 +5083,8 @@ namespace DynamicHelmetHair::HairSolver
 						}
 					}
 				}
-				pushResult = g_dynamicPushMemo.Insert(pushKey, std::move(r));
+				const std::size_t resultBytes = (r.solvedRaw.size() + r.fittedHead.size()) * sizeof(RE::NiPoint3);
+				pushResult = g_dynamicPushMemo.Insert(pushKey, std::move(r), resultBytes);
 			}
 
 			const std::vector<RE::NiPoint3>& solvedRaw = pushResult->solvedRaw;
@@ -4956,6 +5166,7 @@ namespace DynamicHelmetHair::HairSolver
 				logs::warn(
 					"  [HairSolver] '{}': failed to write dynamicData (pointer mismatch or null)",
 					shapeName);
+				fitComplete = false;
 			}
 		}
 
@@ -4963,6 +5174,7 @@ namespace DynamicHelmetHair::HairSolver
 			auto* device = RE::BSGraphics::Renderer::GetDevice();
 			if (!device) {
 				logs::warn("  [HairSolver:Static] Renderer::GetDevice() returned null — skipping static hair shapes");
+				fitComplete = false;
 			} else {
 				const auto staticStartTime = std::chrono::steady_clock::now();
 
@@ -5049,6 +5261,7 @@ namespace DynamicHelmetHair::HairSolver
 								"  [HairSolver:Static] Hair '{}' has no 'NPC Head [Head]' bone — skipping",
 								shapeName);
 						}
+						fitComplete = false;
 						continue;
 					}
 					const RE::NiTransform headBoneToSkin = skinToHeadBone.Invert();
@@ -5056,6 +5269,7 @@ namespace DynamicHelmetHair::HairSolver
 					const auto* skinInst = geom->GetGeometryRuntimeData().skinInstance.get();
 					const auto* skinPart = skinInst ? skinInst->skinPartition.get() : nullptr;
 					if (!skinPart || !skinPart->partitions.data() || skinPart->numPartitions == 0) {
+						fitComplete = false;
 						continue;
 					}
 
@@ -5087,6 +5301,9 @@ namespace DynamicHelmetHair::HairSolver
 						}
 					}
 
+					if (vbOrder.empty()) {
+						fitComplete = false;  // no partition has its buffers yet
+					}
 					for (auto* origVB : vbOrder) {
 						auto& triShapes = vbGroups[origVB];
 						if (triShapes.empty()) {
@@ -5117,6 +5334,7 @@ namespace DynamicHelmetHair::HairSolver
 								vbBytes,
 								actualStride,
 								vertCount);
+							fitComplete = false;
 							continue;
 						}
 
@@ -5134,6 +5352,7 @@ namespace DynamicHelmetHair::HairSolver
 								actualStride,
 								posOff,
 								isFloatPos);
+							fitComplete = false;
 							continue;
 						}
 
@@ -5437,7 +5656,8 @@ namespace DynamicHelmetHair::HairSolver
 						result.circletVerts = job.circletVerts;
 						result.maxPushDist = job.maxPushDist;
 						result.lockCounts = job.lockCounts;
-						g_staticPushMemo.Insert(job.cacheKey, std::move(result));
+						const std::size_t resultBytes = result.deformedBytes.size() + result.fittedHeadPos.size() * sizeof(RE::NiPoint3);
+						g_staticPushMemo.Insert(job.cacheKey, std::move(result), resultBytes);
 					}
 					if (job.pushedVerts == 0 && job.lockCounts.locked + job.lockCounts.eased == 0) {
 						if (!job.fittedHeadPos.empty()) {
@@ -5467,6 +5687,7 @@ namespace DynamicHelmetHair::HairSolver
 							job.shapeName,
 							static_cast<std::uint32_t>(hr),
 							job.vbBytes);
+						fitComplete = false;
 						continue;
 					}
 
@@ -5552,7 +5773,9 @@ namespace DynamicHelmetHair::HairSolver
 		} else {
 			if (lockCoveredSmp) {
 				// Static SMP hair was locked in the static solve above.
-				ApplyCoveredSmpHairLock(actorID, a_dynamicHairShapes, origin, bvh, closedOpenings, smpLockBlendDist, sceneKey, cacheStats, debugLog);
+				if (!ApplyCoveredSmpHairLock(actorID, a_dynamicHairShapes, origin, bvh, closedOpenings, smpLockBlendDist, sceneKey, cacheStats, debugLog)) {
+					fitComplete = false;
+				}
 			}
 			if (hideOutsideShell || cullDeepCoveredSmp) {
 				// hideOutsideShell keeps hair under the helmet drawn (it shows through gaps in the helmet) and hides
@@ -5568,7 +5791,15 @@ namespace DynamicHelmetHair::HairSolver
 				coverTrim.coveredCullDepth = coveredCullDepth;
 				coverTrim.sceneKey = sceneKey;
 				coverTrim.cacheStats = &cacheStats;
-				ApplyHairIndexBufferTrim(actorID, a_dynamicHairShapes, a_staticHairGeoms, coverTrim, debugLog);
+				if (!ApplyHairIndexBufferTrim(actorID, a_dynamicHairShapes, a_staticHairGeoms, coverTrim, debugLog)) {
+					fitComplete = false;
+				}
+			}
+			if (fitComplete) {
+				std::scoped_lock lock(g_cacheMutex);
+				if (auto it = g_actorStates.find(actorID); it != g_actorStates.end()) {
+					it->second.appliedFitInputs = fitInputs;
+				}
 			}
 		}
 
